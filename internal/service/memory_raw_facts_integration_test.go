@@ -86,12 +86,31 @@ func TestRawWriteFactsWorker(t *testing.T) {
 	}
 	s := service.NewMemoryService(f.DB, f.Engine)
 	mem := f.FactsMemory.ID
-	first := service.MemoryRawWriteTurn{UserInput: "orange-marker", AgentResponse: "peach-marker", ConversationAt: "2026-11-02T09:00:00+08:00"}
+	exitFail := 1
+	addedTwo := 2
+	first := service.MemoryRawWriteTurn{
+		UserInput:      "orange-marker",
+		AgentResponse:  "peach-marker",
+		ConversationAt: "2026-11-02T09:00:00+08:00",
+		Execution: []service.MemoryExecutionItem{
+			{Type: "read", Paths: []string{"rawonly_read_token_alpha.go"}},
+			{Type: "search", Queries: []string{"rawonly_search_token_beta"}},
+			{Type: "mcp", Tool: "github_issue", Status: "ok", Summary: "rawonly_mcp_token_gamma"},
+			{Type: "edit", Path: "facts_edit_token_epsilon.go", Added: &addedTwo},
+			{Type: "test", Command: "go test ./...", Status: "failed", ExitCode: &exitFail, Error: "facts_test_token_zeta"},
+			{Type: "git", Action: "commit", Branch: "feat/pr4", Commit: "facts_git_token_eta", Status: "ok"},
+			{Type: "user_decision", Question: "Keep hook only?", Decision: "facts_decision_token_theta"},
+		},
+		ExecutionOmitted: 3,
+		Attachments: []service.MemoryTurnAttachment{
+			{Count: 1, Filename: "rawonly_att_token_delta.png", MimeType: "image/png"},
+		},
+	}
 	second := service.MemoryRawWriteTurn{UserInput: "violet-marker", AgentResponse: "green-marker", ConversationAt: "2026-11-01T09:00:00+08:00"}
 	note := "standalone-marker " + strings.Repeat("a line of independent text. ", 50)
 	for i, req := range []service.MemoryRawWriteRequest{
 		{Origin: "hook", Messages: []service.MemoryRawWriteTurn{first}},
-		{Origin: "hook", Messages: []service.MemoryRawWriteTurn{first, second}},
+		{Origin: "hook", Messages: []service.MemoryRawWriteTurn{second}},
 		{Origin: "agent", Content: &note},
 	} {
 		req.AgentID = "fixture"
@@ -170,6 +189,54 @@ func TestRawWriteFactsWorker(t *testing.T) {
 					t.Fatalf("missing input for %s (%d bytes)", turn.UserInput, len(sent))
 				}
 			}
+			// Raw-only execution fields & attachments MUST NEVER leak into Facts prompts
+			// (neither on the original batch after process recovery nor in same-session follow-up context!).
+			for _, forbidden := range []string{
+				"rawonly_read_token_alpha",
+				"rawonly_search_token_beta",
+				"rawonly_mcp_token_gamma",
+				"rawonly_att_token_delta",
+				"[omitted]",
+				"Execution Omitted:",
+			} {
+				if strings.Contains(sent, forbidden) {
+					t.Fatalf("batch %d leaked Raw-only token %q into Facts LLM prompt:\n%s", i, forbidden, sent)
+				}
+			}
+			if i == 0 {
+				// Facts-eligible evidence MUST appear on Batch 0 (including after process crash recovery!).
+				for _, required := range []string{
+					"Tool Evidence:",
+					"facts_edit_token_epsilon.go",
+					"facts_test_token_zeta",
+					"facts_git_token_eta",
+					"facts_decision_token_theta",
+				} {
+					if !strings.Contains(sent, required) {
+						t.Fatalf("batch 0 missing Facts-eligible evidence %q in prompt:\n%s", required, sent)
+					}
+				}
+				// Verify Raw itself still preserves the Raw-only tokens!
+				rawDoc, re := s.GetAgentMemoryMessage(f.Context, mem, r.ID)
+				if re != nil || !strings.Contains(rawDoc.Content, "rawonly_read_token_alpha.go") || !strings.Contains(rawDoc.Content, "rawonly_att_token_delta.png") {
+					t.Fatalf("raw readback lost raw-only tokens: %+v err=%v", rawDoc, re)
+				}
+			}
 		}
+	}
+	// Facts-disabled memory (Raw-only) MUST NOT create any MemoryTask for enhanced Hook batches!
+	if _, e := s.SaveRawMemory(f.Context, f.RawMemory.ID, &service.MemoryRawWriteRequest{
+		Origin:         "hook",
+		AgentID:        "fixture",
+		SessionID:      "raw-only-session",
+		IdempotencyKey: "facts-disabled-check",
+		Messages:       []service.MemoryRawWriteTurn{first},
+	}); e != nil {
+		t.Fatal(e)
+	}
+	var rawOnlyTasks int64
+	f.DB.Model(&entity.MemoryTask{}).Where("memory_id = ?", f.RawMemory.ID).Count(&rawOnlyTasks)
+	if rawOnlyTasks != 0 {
+		t.Fatalf("expected 0 facts tasks on Raw-only memory, got %d", rawOnlyTasks)
 	}
 }

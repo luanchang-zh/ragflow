@@ -69,9 +69,13 @@ type MemoryMessage struct {
 // MemoryTurn is one exchange inside a batched session submission. Its CreatedAt
 // is the turn's own clock, which is what the extractor anchors relative dates to.
 type MemoryTurn struct {
-	UserInput     string
-	AgentResponse string
-	CreatedAt     string
+	UserInput        string                 `json:"UserInput"`
+	AgentResponse    string                 `json:"AgentResponse"`
+	CreatedAt        string                 `json:"CreatedAt"`
+	Execution        []MemoryExecutionItem  `json:"Execution,omitempty"`
+	ExecutionOmitted int                    `json:"ExecutionOmitted,omitempty"`
+	Attachments      []MemoryTurnAttachment `json:"Attachments,omitempty"`
+	TurnStatus       string                 `json:"TurnStatus,omitempty"`
 }
 
 // turns returns the message as a list of turns, so callers that predate batching
@@ -97,20 +101,6 @@ func (m MemoryMessage) lastTurnAt() string {
 		}
 	}
 	return last
-}
-
-// renderTranscript renders every turn with its own timestamp, the same shape a
-// single turn gets. A turn without a time keeps its text and says nothing about
-// when it happened, so the extractor cannot invent a date for it.
-func renderTranscript(turns []MemoryTurn) string {
-	lines := make([]string, 0, len(turns)*3)
-	for _, turn := range turns {
-		if when := strings.TrimSpace(turn.CreatedAt); when != "" {
-			lines = append(lines, "Conversation time: "+when)
-		}
-		lines = append(lines, "User Input: "+turn.UserInput, "Agent Response: "+turn.AgentResponse)
-	}
-	return strings.Join(lines, "\n")
 }
 
 const (
@@ -750,11 +740,24 @@ func buildMemoryTaskRecords(rawMessageID int64, memoryID string, msg MemoryMessa
 	if turns := msg.turns(); len(turns) > 1 {
 		encoded := make([]map[string]any, 0, len(turns))
 		for _, turn := range turns {
-			encoded = append(encoded, map[string]any{
+			entry := map[string]any{
 				"user_input":      turn.UserInput,
 				"agent_response":  turn.AgentResponse,
 				"conversation_at": turn.CreatedAt,
-			})
+			}
+			if len(turn.Execution) > 0 {
+				entry["execution"] = turn.Execution
+			}
+			if turn.ExecutionOmitted > 0 {
+				entry["execution_omitted"] = turn.ExecutionOmitted
+			}
+			if len(turn.Attachments) > 0 {
+				entry["attachments"] = turn.Attachments
+			}
+			if turn.TurnStatus != "" {
+				entry["turn_status"] = turn.TurnStatus
+			}
+			encoded = append(encoded, entry)
 		}
 		input["turns"] = encoded
 	}

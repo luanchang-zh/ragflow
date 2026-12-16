@@ -44,9 +44,13 @@ type MemoryRawWriteRequest struct {
 }
 
 type MemoryRawWriteTurn struct {
-	UserInput      string `json:"user_input"`
-	AgentResponse  string `json:"agent_response"`
-	ConversationAt string `json:"conversation_at"`
+	UserInput        string                 `json:"user_input"`
+	AgentResponse    string                 `json:"agent_response"`
+	ConversationAt   string                 `json:"conversation_at"`
+	Execution        []MemoryExecutionItem  `json:"execution,omitempty"`
+	ExecutionOmitted int                    `json:"execution_omitted,omitempty"`
+	Attachments      []MemoryTurnAttachment `json:"attachments,omitempty"`
+	TurnStatus       string                 `json:"turn_status,omitempty"`
 }
 
 type MemoryRawWriteReceipt struct {
@@ -106,12 +110,9 @@ func validateMemoryRawWrite(req *MemoryRawWriteRequest) *MemoryAgentError {
 		if req.Content != nil || len(req.Messages) == 0 || req.AgentID == "" || req.SessionID == "" || req.ConversationAt != "" {
 			return NewMemoryAgentInvalidArgumentError("hook requires messages, agent_id and session_id, without content or a batch timestamp.")
 		}
-		for _, t := range req.Messages {
-			if strings.TrimSpace(t.UserInput) == "" || strings.TrimSpace(t.AgentResponse) == "" || t.ConversationAt == "" {
-				return NewMemoryAgentInvalidArgumentError("Each hook turn requires both texts and conversation_at.")
-			}
-			if _, err := NormalizeConversationAt(t.ConversationAt); err != nil {
-				return NewMemoryAgentInvalidArgumentError(err.Error())
+		for i, t := range req.Messages {
+			if e := validateMemoryRawWriteTurn(i, t); e != nil {
+				return e
 			}
 		}
 	default:
@@ -246,7 +247,15 @@ func memoryWriteMessage(req *MemoryRawWriteRequest, op *entity.MemoryWriteOperat
 	} else {
 		m.CreatedAt = ""
 		for _, t := range req.Messages {
-			m.Turns = append(m.Turns, MemoryTurn{UserInput: t.UserInput, AgentResponse: t.AgentResponse, CreatedAt: t.ConversationAt})
+			m.Turns = append(m.Turns, MemoryTurn{
+				UserInput:        t.UserInput,
+				AgentResponse:    t.AgentResponse,
+				CreatedAt:        t.ConversationAt,
+				Execution:        t.Execution,
+				ExecutionOmitted: t.ExecutionOmitted,
+				Attachments:      t.Attachments,
+				TurnStatus:       t.TurnStatus,
+			})
 		}
 		m.CreatedAt = m.lastTurnAt()
 	}

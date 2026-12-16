@@ -184,7 +184,7 @@ func memoryWindowSources(taskID, conversation string, turns []MemoryTurn) map[st
 	spans := make([]memoryTurnSpan, 0, len(turns))
 	pos := 0
 	for i, turn := range turns {
-		text := renderTranscript([]MemoryTurn{turn})
+		text := renderFactsTranscript([]MemoryTurn{turn})
 		spans = append(spans, memoryTurnSpan{pos, pos + len(text), i + 1})
 		pos += len(text) + 1
 	}
@@ -582,7 +582,7 @@ func (s *MemoryMessageService) extractMemoryTask(ctx context.Context, task *enti
 		return []extractedMemory{}, nil
 	}
 
-	extracted, err := s.extractByLLM(ctx, mem, kinds, msg, task.TaskID)
+	extracted, err := s.extractByLLM(ctx, mem, kinds, msg, task.TaskID, task.SourceID)
 	if err != nil {
 		if errors.Is(err, errMemoryChatCall) {
 			// A failed model call says nothing about the conversation, and the
@@ -658,12 +658,12 @@ func (s *MemoryMessageService) storeMemoryTaskExtraction(ctx context.Context, ta
 // conversation, the memory's model settings and the memory-level prompt
 // customization. Adding or retuning a memory type is a template change, not a
 // change here.
-func (s *MemoryMessageService) extractByLLM(ctx context.Context, mem *CreateMemoryResponse, kinds []string, msg MemoryMessage, taskID string) ([]extractedMemory, error) {
+func (s *MemoryMessageService) extractByLLM(ctx context.Context, mem *CreateMemoryResponse, kinds []string, msg MemoryMessage, taskID string, excludeSourceID ...int64) ([]extractedMemory, error) {
 	// Every turn carries its own time: that is the reference for relative dates.
 	// Without it the template would have to guess "yesterday" from the model's
 	// clock. A batched session renders as one multi-turn transcript, so a later
 	// turn can refine or contradict an earlier one inside a single extraction.
-	conversation := renderTranscript(msg.turns())
+	conversation := renderFactsTranscript(msg.turns())
 	if msg.Origin == MemoryAgentOriginAgent {
 		conversation = msg.Content
 	}
@@ -686,7 +686,11 @@ func (s *MemoryMessageService) extractByLLM(ctx context.Context, mem *CreateMemo
 	// conversation instead of extracting it. Duplicates that per-window calls
 	// produce are merged afterwards by the compile stage's LLM-judged dedup and,
 	// across conversations, by consolidation.
-	chunks := memoryConversationChunks(sourceID, conversation, s.memorySessionContext(ctx, mem, msg), memoryScopeContext(mem))
+	var rawSourceID int64
+	if len(excludeSourceID) > 0 {
+		rawSourceID = excludeSourceID[0]
+	}
+	chunks := memoryConversationChunks(sourceID, conversation, s.memorySessionContext(ctx, mem, msg, rawSourceID), memoryScopeContext(mem))
 	windowSources := memoryWindowSources(sourceID, conversation, msg.turns())
 	collected := make([]extractedMemory, 0, len(kinds))
 	for _, kind := range kinds {
@@ -899,11 +903,26 @@ func turnsFromTaskInput(value any) []MemoryTurn {
 	}
 	turns := make([]MemoryTurn, 0, len(raw))
 	for _, turn := range raw {
-		turns = append(turns, MemoryTurn{
+		mt := MemoryTurn{
 			UserInput:     stringFromJSONMap(turn, "user_input"),
 			AgentResponse: stringFromJSONMap(turn, "agent_response"),
 			CreatedAt:     stringFromJSONMap(turn, "conversation_at"),
-		})
+			TurnStatus:    stringFromJSONMap(turn, "turn_status"),
+		}
+		if rawExec, ok := turn["execution"]; ok && rawExec != nil {
+			if encoded, err := json.Marshal(rawExec); err == nil {
+				_ = json.Unmarshal(encoded, &mt.Execution)
+			}
+		}
+		if omitted, ok := turn["execution_omitted"]; ok && omitted != nil {
+			mt.ExecutionOmitted = int(memoryFloatParam(omitted, 0))
+		}
+		if rawAtt, ok := turn["attachments"]; ok && rawAtt != nil {
+			if encoded, err := json.Marshal(rawAtt); err == nil {
+				_ = json.Unmarshal(encoded, &mt.Attachments)
+			}
+		}
+		turns = append(turns, mt)
 	}
 	return turns
 }

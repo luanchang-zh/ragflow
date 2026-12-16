@@ -50,8 +50,9 @@ type memoryCLIConfigFile struct {
 }
 
 type memoryCLIMemorySection struct {
-	MemoryID string                 `yaml:"memory_id"`
-	Search   memoryCLISearchSection `yaml:"search"`
+	MemoryID string                 `yaml:"memory_id,omitempty"`
+	Search   memoryCLISearchSection `yaml:"search,omitempty"`
+	Hook     memoryCLIHookSection   `yaml:"hook,omitempty"`
 }
 
 type memoryCLISearchSection struct {
@@ -125,20 +126,76 @@ type memoryCLIRecord struct {
 	Sources   []memoryCLIObservationSource `json:"sources,omitempty"`
 }
 
-// MemoryCLIEnv allows tests to inject environment, config dir, and HTTP transport.
+// MemoryCLIEnv allows tests to inject environment, config dir, clock, scheduler, and HTTP transport.
 type MemoryCLIEnv struct {
 	Stdin         io.Reader
 	LookupEnv     func(string) (string, bool)
 	UserConfigDir func() (string, error)
+	HomeDir       func() (string, error)
+	Getwd         func() (string, error)
+	Now           func() time.Time
+	Executable    func() (string, error)
 	HTTPClient    *http.Client
+	Scheduler     memoryScheduler
+	WakeScheduler func() error
 }
 
 func defaultMemoryCLIEnv() MemoryCLIEnv {
 	return MemoryCLIEnv{
 		LookupEnv:     os.LookupEnv,
 		UserConfigDir: os.UserConfigDir,
+		HomeDir:       os.UserHomeDir,
+		Getwd:         os.Getwd,
+		Now:           time.Now,
+		Executable:    os.Executable,
 		HTTPClient:    &http.Client{Timeout: memoryCLIRequestTimeout},
 	}
+}
+
+func memoryCLINow(env MemoryCLIEnv) time.Time {
+	if env.Now != nil {
+		return env.Now()
+	}
+	return time.Now()
+}
+
+func memoryCLIGetwd(env MemoryCLIEnv) (string, error) {
+	if env.Getwd != nil {
+		return env.Getwd()
+	}
+	return os.Getwd()
+}
+
+func memoryCLIHomeDir(env MemoryCLIEnv) (string, error) {
+	if env.HomeDir != nil {
+		return env.HomeDir()
+	}
+	return os.UserHomeDir()
+}
+
+func memoryCLIStdin(env MemoryCLIEnv) io.Reader {
+	if env.Stdin != nil {
+		return env.Stdin
+	}
+	return os.Stdin
+}
+
+func memoryCLIExecutable(env MemoryCLIEnv) (string, error) {
+	if env.Executable != nil {
+		return env.Executable()
+	}
+	p, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return canonicalLocalPath(p), nil
+}
+
+func memoryCLIScheduler(env MemoryCLIEnv) memoryScheduler {
+	if env.Scheduler != nil {
+		return env.Scheduler
+	}
+	return newDefaultMemoryScheduler(env)
 }
 
 // IsMemoryCommand reports whether args invoke the new-style `memory` subcommand.
@@ -217,7 +274,7 @@ func RunMemoryCLIWithEnv(args []string, stdout, stderr io.Writer, env MemoryCLIE
 	}
 
 	if !foundMemory || len(subArgs) == 0 {
-		fmt.Fprintln(stderr, "Error: missing memory subcommand (expected: add, search, get).")
+		fmt.Fprintln(stderr, "Error: missing memory subcommand (expected: setup, hook, flush, status, queue, add, search, get).")
 		return 2
 	}
 
@@ -225,6 +282,16 @@ func RunMemoryCLIWithEnv(args []string, stdout, stderr io.Writer, env MemoryCLIE
 	case "--help", "-h":
 		printMemoryCLIUsage(stdout)
 		return 0
+	case "setup":
+		return runMemorySetupCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
+	case "hook":
+		return runMemoryHookCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
+	case "flush":
+		return runMemoryFlushCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
+	case "status":
+		return runMemoryStatusCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
+	case "queue":
+		return runMemoryQueueCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
 	case "add":
 		return runMemoryAddCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
 	case "search":
@@ -232,13 +299,20 @@ func RunMemoryCLIWithEnv(args []string, stdout, stderr io.Writer, env MemoryCLIE
 	case "get":
 		return runMemoryGetCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
 	default:
-		fmt.Fprintf(stderr, "Error: unknown memory subcommand %q (expected: add, search, get).\n", subArgs[0])
+		fmt.Fprintf(stderr, "Error: unknown memory subcommand %q (expected: setup, hook, flush, status, queue, add, search, get).\n", subArgs[0])
 		return 2
 	}
 }
 
 func printMemoryCLIUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage:
+  ragflow-cli memory setup [--memory-id ID] [--dir PATH]... [--host URL] [--enable-capture|--no-capture] [--enable-remind|--no-remind] [--install-hooks|--no-hooks] [--install-scheduler|--no-scheduler] [--disable|--uninstall] [--non-interactive] [--output text|json] [--config PATH]
+  ragflow-cli memory hook [--host codex|codex-cli|codex-desktop] [--config PATH] < event.json
+  ragflow-cli memory flush [--output json|text] [--config PATH]
+  ragflow-cli memory status [--dir PATH] [--output text|json] [--config PATH]
+  ragflow-cli memory queue list [--output json|plain] [--config PATH]
+  ragflow-cli memory queue retry <batch_id> [--output json|plain] [--config PATH]
+  ragflow-cli memory queue discard <batch_id> [--yes] [--output json|plain] [--config PATH]
   ragflow-cli memory add (--content TEXT | --file PATH | --file - | --retry OPERATION_ID) [--output json|plain] [--config PATH]
   ragflow-cli memory search [query] [--scope facts|raw] [--limit N] [--preview-chars N] [--output json|plain] [--config PATH]
   ragflow-cli memory get <id> [--output json|plain] [--config PATH]
@@ -592,8 +666,15 @@ func resolveMemoryCLIConfig(explicitPath string, hasExplicitFlag bool, env Memor
 	if envMemID, ok := env.LookupEnv("RAGFLOW_MEMORY_ID"); ok && strings.TrimSpace(envMemID) != "" {
 		memoryID = strings.TrimSpace(envMemID)
 	}
+	if memoryID == "" && len(fileCfg.Memory.Hook.Bindings) > 0 {
+		if cwd, wdErr := memoryCLIGetwd(env); wdErr == nil && strings.TrimSpace(cwd) != "" {
+			if bound, ok := newLocalDirTargetResolver(fileCfg.Memory.Hook.Bindings).ResolveCLITarget(cwd); ok {
+				memoryID = bound.MemoryID
+			}
+		}
+	}
 	if memoryID == "" {
-		return nil, errors.New("target memory_id is required (set RAGFLOW_MEMORY_ID or memory.memory_id in trusted config)")
+		return nil, errors.New("target memory_id is required (set RAGFLOW_MEMORY_ID, memory.memory_id, or bind the current directory via memory setup)")
 	}
 
 	limit := memoryCLIDefaultLimit

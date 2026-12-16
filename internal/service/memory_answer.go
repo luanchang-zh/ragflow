@@ -325,33 +325,51 @@ func compactMemoryTranscript(raw string, limit int) string {
 		return raw
 	}
 	const (
-		timestamp = "Conversation time: "
-		user      = "User Input: "
-		agent     = "Agent Response: "
+		timestamp   = "Conversation time: "
+		user        = "User Input: "
+		attachments = "User Attachments: "
+		execution   = "Execution:"
+		turnStatus  = "Turn Status: "
+		agent       = "Agent Response: "
 	)
 	var out strings.Builder
 	var field string
 	pos, replyStart := 0, 0
 	for line := range strings.Lines(raw) {
-		isTime, isUser := strings.HasPrefix(line, timestamp), strings.HasPrefix(line, user)
-		if field == agent && (isTime || isUser) {
+		isTime := strings.HasPrefix(line, timestamp)
+		isUser := strings.HasPrefix(line, user)
+		isAttachments := strings.HasPrefix(line, attachments)
+		isExecHeader := strings.TrimRight(line, "\r\n") == execution
+		isExecItem := field == execution && strings.HasPrefix(line, "- ")
+		isTurnStatus := strings.HasPrefix(line, turnStatus)
+		isAgent := strings.HasPrefix(line, agent)
+
+		if field == agent && (isTime || isUser || isAttachments) {
 			out.WriteString(compactMemoryReply(raw[replyStart:pos-1], limit))
 			out.WriteByte('\n')
 			field = ""
 		}
 		switch {
-		case isTime && field == "":
+		case isTime && (field == "" || field == turnStatus || field == execution):
 			field = timestamp
-		case isUser && (field == "" || field == timestamp):
+		case isUser && (field == "" || field == timestamp || field == turnStatus || field == execution):
 			field = user
-		case strings.HasPrefix(line, agent):
-			if field != user {
+		case isAttachments && (field == "" || field == timestamp || field == user || field == turnStatus || field == execution):
+			field = attachments
+		case isExecHeader && (field == user || field == attachments):
+			field = execution
+		case isExecItem:
+			// Preserve execution records verbatim; never mix into Agent Response.
+		case isTurnStatus && (field == user || field == attachments || field == execution):
+			field = turnStatus
+		case isAgent:
+			if field != user && field != attachments && field != execution && field != turnStatus {
 				return raw
 			}
 			field = agent
 			replyStart = pos + len(agent)
 			out.WriteString(agent)
-		case isTime || isUser || field == "" || field == timestamp:
+		case isTime || isUser || isAttachments || isExecHeader || isTurnStatus || field == "" || field == timestamp || field == turnStatus || field == execution:
 			return raw
 		}
 		if field != agent {
@@ -359,11 +377,14 @@ func compactMemoryTranscript(raw string, limit int) string {
 		}
 		pos += len(line)
 	}
-	if field != agent {
-		return raw
+	if field == agent {
+		out.WriteString(compactMemoryReply(raw[replyStart:], limit))
+		return out.String()
 	}
-	out.WriteString(compactMemoryReply(raw[replyStart:], limit))
-	return out.String()
+	if field == turnStatus || field == execution {
+		return out.String()
+	}
+	return raw
 }
 
 func compactMemoryReply(reply string, limit int) string {

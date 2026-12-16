@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -234,7 +235,13 @@ func splitMemoryWindows(conversation string, budget int) []string {
 // budget, falling back to the last space and finally to the budget itself.
 func memoryWindowCut(text string, budget int) int {
 	window := text[:budget]
+	if idx := strings.LastIndex(window, "\nConversation time:"); idx > 0 {
+		return idx + 1
+	}
 	if idx := strings.LastIndex(window, "\nUser Input:"); idx > 0 {
+		return idx + 1
+	}
+	if idx := strings.LastIndex(window, "\nTool Evidence:"); idx > 0 {
 		return idx + 1
 	}
 	if idx := strings.LastIndex(window, "\nAgent Response:"); idx > 0 {
@@ -629,7 +636,7 @@ func (s *MemoryMessageService) writeMemoryLinks(ctx context.Context, mem *Create
 // turns, no gap larger than memoryWindowSessionGap, oldest first. It is
 // context only — the extractor is told to read it, never to extract from it, so
 // the same turn is not remembered twice.
-func (s *MemoryMessageService) memorySessionContext(ctx context.Context, mem *CreateMemoryResponse, msg MemoryMessage) string {
+func (s *MemoryMessageService) memorySessionContext(ctx context.Context, mem *CreateMemoryResponse, msg MemoryMessage, excludeSourceID ...int64) string {
 	// A standalone note remains independent even if the host binds a session.
 	if msg.Origin == MemoryAgentOriginAgent {
 		return ""
@@ -637,11 +644,17 @@ func (s *MemoryMessageService) memorySessionContext(ctx context.Context, mem *Cr
 	if s == nil || s.memories == nil || s.memories.docEngine == nil || mem == nil || msg.SessionID == "" {
 		return ""
 	}
-	current := fmt.Sprintf("User Input: %s\nAgent Response: %s", msg.UserInput, msg.AgentResponse)
+	var currentSourceID int64
+	if len(excludeSourceID) > 0 {
+		currentSourceID = excludeSourceID[0]
+	}
+	currentRaw := renderTranscript(msg.turns())
+	currentFacts := renderFactsTranscript(msg.turns())
+	currentLegacy := fmt.Sprintf("User Input: %s\nAgent Response: %s", msg.UserInput, msg.AgentResponse)
 	result, err := s.memories.docEngine.Search(ctx, &enginetypes.SearchRequest{
 		IndexNames:   memoryRowIndexNames(mem, s.memories.docEngine),
 		Limit:        memoryWindowSessionTurn + 1,
-		SelectFields: []string{"content", "valid_at"},
+		SelectFields: []string{"message_id", "content", "valid_at", "raw_input_json"},
 		Filter: map[string]interface{}{
 			"memory_id":    []string{mem.ID},
 			"session_id":   []string{msg.SessionID},
@@ -661,8 +674,25 @@ func (s *MemoryMessageService) memorySessionContext(ctx context.Context, mem *Cr
 	}
 	turns := make([]string, 0, len(result.Chunks))
 	for _, chunk := range result.Chunks {
-		content := memoryStringParam(chunk["content"])
-		if content == "" || content == current {
+		if currentSourceID > 0 && int64(memoryNumberParam(chunk["message_id"])) == currentSourceID {
+			continue
+		}
+		rawContent := memoryStringParam(chunk["content"])
+		content := ""
+		if rawInput := strings.TrimSpace(memoryStringParam(chunk["raw_input_json"])); rawInput != "" {
+			var prior MemoryMessage
+			if json.Unmarshal([]byte(rawInput), &prior) == nil {
+				if prior.Origin == MemoryAgentOriginAgent {
+					content = prior.Content
+				} else if len(prior.turns()) > 0 {
+					content = renderFactsTranscript(prior.turns())
+				}
+			}
+		}
+		if content == "" && rawContent != "" {
+			content = filterRenderedTranscriptForFacts(rawContent)
+		}
+		if strings.TrimSpace(content) == "" || rawContent == currentRaw || rawContent == currentLegacy || (currentSourceID == 0 && content == currentFacts) {
 			continue
 		}
 		stamp := memoryStringParam(chunk["valid_at"])

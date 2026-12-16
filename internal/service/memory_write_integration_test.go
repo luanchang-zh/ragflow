@@ -265,6 +265,108 @@ func TestRawWriteRealEngines(t *testing.T) {
 			if err != nil || input.Content != text || input.Origin != "agent" || len(input.Turns) != 0 {
 				t.Fatalf("long input=%+v err=%v", input, err)
 			}
+
+			// PR4 enhanced hook batch across all three engines: execution[], execution_omitted,
+			// interrupted turn, pure-attachment turn, replay, execution conflict, Raw search, and
+			// raw_input_json recovery.
+			exitOne := 1
+			addedThree := 3
+			removedOne := 1
+			pr4Turns := []MemoryRawWriteTurn{
+				{
+					ConversationAt: "2026-12-16T10:00:00+08:00",
+					UserInput:      "Check timezone test first.",
+					Execution: []MemoryExecutionItem{
+						{Type: "read", Paths: []string{"internal/service/memory_search.go"}},
+						{Type: "test", Command: "bash build.sh --test ./internal/service", Status: "failed", ExitCode: &exitOne, Error: "TestPR4UniqueErrToken", FailedTests: []string{"TestPR4UniqueErrToken"}},
+					},
+					AgentResponse: "Reproduced timezone issue without edits.",
+				},
+				{
+					ConversationAt: "2026-12-16T10:03:00+08:00",
+					UserInput:      "Fix and retest.",
+					Execution: []MemoryExecutionItem{
+						{Type: "edit", Path: "internal/service/pr4_unique_path.go", Added: &addedThree, Removed: &removedOne},
+					},
+					ExecutionOmitted: 2,
+					TurnStatus:       "interrupted",
+				},
+				{
+					ConversationAt: "2026-12-16T10:05:00+08:00",
+					Attachments: []MemoryTurnAttachment{
+						{Count: 1, Filename: "arch.png", MimeType: "image/png", Note: "diagram"},
+					},
+					AgentResponse: "Reviewed arch.png.",
+				},
+			}
+			pr4Req := &MemoryRawWriteRequest{
+				Origin:         "hook",
+				AgentID:        "codex-cli",
+				SessionID:      "pr4-enhanced-session",
+				IdempotencyKey: "pr4-enhanced-batch-01",
+				Messages:       pr4Turns,
+			}
+			pr4Saved, e := s.SaveRawMemory(f.Context, f.FactsMemory.ID, pr4Req)
+			if e != nil || pr4Saved.Deduplicated || pr4Saved.Origin != "hook" || pr4Saved.Status != "saved" {
+				t.Fatalf("pr4 save=%+v err=%v", pr4Saved, e)
+			}
+			pr4Replay, e := NewMemoryService(f.DB, f.Engine).SaveRawMemory(f.Context, f.FactsMemory.ID, pr4Req)
+			if e != nil || pr4Replay.ID != pr4Saved.ID || !pr4Replay.Deduplicated {
+				t.Fatalf("pr4 replay=%+v err=%v", pr4Replay, e)
+			}
+			// Modifying execution on the same key MUST trigger IDEMPOTENCY_CONFLICT!
+			pr4Conflict := *pr4Req
+			pr4ConflictTurns := append([]MemoryRawWriteTurn(nil), pr4Turns...)
+			pr4ConflictTurns[0].Execution = []MemoryExecutionItem{{Type: "read", Paths: []string{"other.go"}}}
+			pr4Conflict.Messages = pr4ConflictTurns
+			if _, ce := s.SaveRawMemory(f.Context, f.FactsMemory.ID, &pr4Conflict); ce == nil || ce.Code != MemoryAgentErrIdempotencyConflict {
+				t.Fatalf("pr4 execution conflict=%v", ce)
+			}
+			pr4Raw, e := s.GetAgentMemoryMessage(f.Context, f.FactsMemory.ID, pr4Saved.ID)
+			if e != nil || pr4Raw.ValidAt != "2026-12-16T10:05:00+08:00" || pr4Raw.Origin != "hook" {
+				t.Fatalf("pr4 read=%+v err=%v", pr4Raw, e)
+			}
+			for _, wantSub := range []string{
+				"Conversation time: 2026-12-16T10:00:00+08:00",
+				"TestPR4UniqueErrToken",
+				"internal/service/pr4_unique_path.go",
+				"[omitted] 2 execution item(s) omitted",
+				"Turn Status: interrupted",
+				"User Attachments: count=1, arch.png, image/png, note: diagram",
+			} {
+				if !strings.Contains(pr4Raw.Content, wantSub) {
+					t.Fatalf("pr4 raw missing %q in:\n%s", wantSub, pr4Raw.Content)
+				}
+			}
+			var pr4Task entity.MemoryTask
+			if err := f.DB.Where("memory_id = ? AND source_id = ?", f.FactsMemory.ID, mustRawID(t, pr4Saved.ID)).Take(&pr4Task).Error; err != nil {
+				t.Fatal(err)
+			}
+			pr4Loaded, err := NewMemoryMessageService(s).loadRawTaskInput(f.Context, &pr4Task)
+			if err != nil || len(pr4Loaded.Turns) != 3 || len(pr4Loaded.Turns[0].Execution) != 2 || pr4Loaded.Turns[1].TurnStatus != "interrupted" || pr4Loaded.Turns[1].ExecutionOmitted != 2 || len(pr4Loaded.Turns[2].Attachments) != 1 {
+				t.Fatalf("pr4 recovered input=%+v err=%v", pr4Loaded, err)
+			}
+			// Raw search MUST hit execution-only tokens across ES, OpenSearch, and Infinity.
+			pr4Deadline := time.Now().Add(12 * time.Second)
+			pr4Hit := false
+			for time.Now().Before(pr4Deadline) {
+				res, se := s.SearchAgentMemory(f.Context, f.FactsMemory.ID, &MemoryAgentSearchRequest{Scope: "raw", Query: "TestPR4UniqueErrToken", Limit: 10, PreviewChars: 200})
+				if se == nil {
+					for _, item := range res.Results {
+						if item.ID == pr4Saved.ID {
+							pr4Hit = true
+							break
+						}
+					}
+					if pr4Hit {
+						break
+					}
+				}
+				time.Sleep(250 * time.Millisecond)
+			}
+			if !pr4Hit {
+				t.Fatalf("engine %s: raw search never hit execution-only token TestPR4UniqueErrToken", kind)
+			}
 			// Disabled and forgotten sources are checked against relational state even
 			// if the search engine projection is stale.
 			id := mustRawID(t, first.ID)

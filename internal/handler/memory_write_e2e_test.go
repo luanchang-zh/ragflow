@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"ragflow/internal/cli"
@@ -46,8 +47,12 @@ func TestRawWriteHTTPMCPCLIRealService(t *testing.T) {
 	})
 	router.POST("/api/v1/messages", h.AddMessage)
 	router.GET("/api/v1/messages/:memory_message/content", h.GetMessageContent)
+	router.GET("/api/v1/memories", h.ListMemories)
 	router.POST("/api/v1/memories", h.CreateMemory)
 	router.PUT("/api/v1/memories/:memory_id", h.UpdateMemory)
+	router.GET("/api/v1/memories/:memory_id/config", h.GetMemoryConfig)
+	router.GET("/api/v1/memories/:memory_id/status", h.GetMemoryStatus)
+	router.POST("/api/v1/memories/:memory_id/search", h.SearchAgentMemory)
 	router.GET("/api/v1/messages/search", h.SearchMessage)
 	router.GET("/api/v1/users/me", func(c *gin.Context) {
 		user := f.UserID
@@ -357,6 +362,123 @@ for change in [{"embd_id":"another-model"}, {"memory_type":["raw","memory_facts"
 	if out := post("/api/v1/messages", request); out["data"].(map[string]any)["error"].(map[string]any)["code"] != "PAYLOAD_TOO_LARGE" {
 		t.Fatal("oversize request not rejected")
 	}
+
+	// PR4 E2E: real ragflow-cli memory setup -> memory hook (with tool execution + interrupt) ->
+	// memory flush -> new-session memory search --scope raw -> memory get across CLI, HTTP, and MCP.
+	pr4WorkDir := filepath.Join(root, "pr4-project")
+	if err := os.MkdirAll(pr4WorkDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	pr4CfgPath := filepath.Join(root, "ragflow", "rf-pr4.yml")
+	if err := os.MkdirAll(filepath.Dir(pr4CfgPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pr4CfgPath, []byte(fmt.Sprintf("host: %s\napi_key: %s\n", srv.URL, token)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runPR4CLI := func(stdin string, code int, args ...string) []byte {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], append([]string{"-test.run=^TestRawWriteHTTPMCPCLIRealService$", "--", "memory"}, args...)...)
+		cmd.Dir = pr4WorkDir
+		cmd.Stdin = strings.NewReader(stdin)
+		cmd.Env = append(os.Environ(),
+			"RAW_WRITE_CLI_CHILD=1",
+			"XDG_CONFIG_HOME="+root,
+			"RAGFLOW_CONFIG_FILE="+pr4CfgPath,
+			"RAGFLOW_HOST=",
+			"RAGFLOW_API_KEY=",
+			"RAGFLOW_MEMORY_ID=",
+		)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		stdout, err := cmd.Output()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != code {
+			t.Fatalf("PR4 CLI %v: %v %s %s", args, err, stdout, stderr.String())
+		}
+		return stdout
+	}
+	runPR4CLI("", 0, "setup", "--non-interactive", "--no-hooks", "--no-scheduler", "--memory-id", f.RawMemory.ID, "--dir", pr4WorkDir, "--output", "json")
+	hookPayloads := []map[string]any{
+		{"hook_event_name": "SessionStart", "session_id": "pr4-e2e-sess", "cwd": pr4WorkDir, "source": "startup"},
+		{"hook_event_name": "UserPromptSubmit", "session_id": "pr4-e2e-sess", "turn_id": "t1", "cwd": pr4WorkDir, "prompt": "Check the failing service test without editing code."},
+		{"hook_event_name": "PostToolUse", "session_id": "pr4-e2e-sess", "turn_id": "t1", "cwd": pr4WorkDir, "tool_name": "Read", "tool_use_id": "u1", "tool_input": map[string]any{"file_path": filepath.Join(pr4WorkDir, "internal/pr4targetfile.go")}},
+		{"hook_event_name": "PostToolUse", "session_id": "pr4-e2e-sess", "turn_id": "t1", "cwd": pr4WorkDir, "tool_name": "Bash", "tool_use_id": "u2", "tool_input": map[string]any{"command": "go test ./internal/service"}, "tool_response": "--- FAIL: TestPR4ExecOnlyToken99 (0.01s)\nexit status 1"},
+		{"hook_event_name": "Stop", "session_id": "pr4-e2e-sess", "turn_id": "t1", "cwd": pr4WorkDir, "last_assistant_message": "Reproduced the failure without edits."},
+		{"hook_event_name": "UserPromptSubmit", "session_id": "pr4-e2e-sess", "turn_id": "t2", "cwd": pr4WorkDir, "prompt": "Apply the patch now."},
+		{"hook_event_name": "PostToolUse", "session_id": "pr4-e2e-sess", "turn_id": "t2", "cwd": pr4WorkDir, "tool_name": "Edit", "tool_use_id": "u3", "tool_input": map[string]any{"file_path": filepath.Join(pr4WorkDir, "internal/pr4targetfile.go"), "old_string": "a", "new_string": "a\nb"}},
+		{"hook_event_name": "Interrupt", "session_id": "pr4-e2e-sess", "turn_id": "t2", "cwd": pr4WorkDir},
+		{"hook_event_name": "SessionEnd", "session_id": "pr4-e2e-sess", "cwd": pr4WorkDir},
+	}
+	for _, ev := range hookPayloads {
+		b, _ := json.Marshal(ev)
+		runPR4CLI(string(b), 0, "hook", "--host", "codex-cli")
+	}
+	flushOut := runPR4CLI("", 0, "flush", "--output", "json")
+	if !strings.Contains(string(flushOut), `"uploaded_count":1`) {
+		t.Fatalf("PR4 flush unexpected: %s", flushOut)
+	}
+	statusOut := runPR4CLI("", 0, "status", "--output", "json")
+	if !strings.Contains(string(statusOut), `"status":"connected"`) || !strings.Contains(string(statusOut), `"status":"unsupported"`) || !strings.Contains(string(statusOut), `"pending_batches":0`) {
+		t.Fatalf("PR4 status unexpected: %s", statusOut)
+	}
+	// New-session search hitting execution-only error token TestPR4ExecOnlyToken99 and path exec_only_path_99!
+	var hitID string
+	searchDeadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(searchDeadline) {
+		searchOut := runPR4CLI("", 0, "search", "TestPR4ExecOnlyToken99", "--scope", "raw")
+		var sr struct {
+			Results []struct {
+				ID string `json:"id"`
+			} `json:"results"`
+		}
+		if json.Unmarshal(searchOut, &sr) == nil && len(sr.Results) > 0 {
+			hitID = sr.Results[0].ID
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if hitID == "" {
+		t.Fatal("PR4 E2E new-session search never found execution-only token TestPR4ExecOnlyToken99")
+	}
+	cliGet := runPR4CLI("", 0, "get", hitID)
+	var cliRec service.MemoryAgentRecord
+	if err := json.Unmarshal(cliGet, &cliRec); err != nil || cliRec.Origin != "hook" {
+		t.Fatalf("PR4 CLI get failed: %v %s", err, cliGet)
+	}
+	for _, want := range []string{"TestPR4ExecOnlyToken99", "internal/pr4targetfile.go", "Turn Status: interrupted", "Execution:"} {
+		if !strings.Contains(cliRec.Content, want) {
+			t.Fatalf("PR4 CLI get missing %q:\n%s", want, cliRec.Content)
+		}
+	}
+	pathSearchOut := runPR4CLI("", 0, "search", "internal/pr4targetfile.go", "--scope", "raw")
+	if !strings.Contains(string(pathSearchOut), hitID) {
+		t.Fatalf("PR4 E2E path search missed %s: %s\nraw content:\n%s", hitID, pathSearchOut, cliRec.Content)
+	}
+	// HTTP & MCP readback MUST match CLI content identically and keep PR3 schema unchanged!
+	httpResp, err := srv.Client().Get(fmt.Sprintf("%s/api/v1/messages/%s:%s/content?view=agent", srv.URL, f.RawMemory.ID, hitID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer httpResp.Body.Close()
+	var httpMap map[string]any
+	if err := json.NewDecoder(httpResp.Body).Decode(&httpMap); err != nil {
+		t.Fatal(err)
+	}
+	httpData := httpMap["data"].(map[string]any)
+	if _, extra := httpData["execution"]; extra {
+		t.Fatalf("PR4 HTTP readback must not add top-level execution array: %v", httpData)
+	}
+	if httpData["content"].(string) != cliRec.Content {
+		t.Fatalf("HTTP content != CLI content")
+	}
+	mcpRec := unwrap(post("/api/v1/mcp/memory", map[string]any{"jsonrpc": "2.0", "id": 120, "method": "tools/call", "params": map[string]any{"name": "memory_get", "arguments": map[string]any{"id": hitID}}}))
+	if _, extra := mcpRec["execution"]; extra {
+		t.Fatalf("PR4 MCP readback must not add top-level execution array: %v", mcpRec)
+	}
+	if mcpRec["content"].(string) != cliRec.Content {
+		t.Fatalf("MCP content != CLI content")
+	}
+
 	if err := f.DB.Model(&entity.Memory{}).Where("id = ?", f.RawMemory.ID).Update("user_id", "reassigned").Error; err != nil {
 		t.Fatal(err)
 	}
