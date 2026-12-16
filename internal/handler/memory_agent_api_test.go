@@ -18,6 +18,7 @@ import (
 	"ragflow/internal/entity"
 	"ragflow/internal/mcp"
 	"ragflow/internal/permission"
+	"ragflow/internal/server/config"
 	"ragflow/internal/service"
 )
 
@@ -221,7 +222,7 @@ func TestMCPMemoryEndpointIsolationAndParityWithHTTP(t *testing.T) {
 			return `{"chunks":[]}`, nil
 		},
 	}
-	mcpHandler.SetMemoryService(memSvc, "m1")
+	mcpHandler.SetMemoryService(memSvc, config.MCPConfig{MemoryID: "m1"})
 
 	r := gin.New()
 	authInject := func(c *gin.Context) {

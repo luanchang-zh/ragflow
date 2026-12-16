@@ -630,6 +630,10 @@ func (s *MemoryMessageService) writeMemoryLinks(ctx context.Context, mem *Create
 // context only — the extractor is told to read it, never to extract from it, so
 // the same turn is not remembered twice.
 func (s *MemoryMessageService) memorySessionContext(ctx context.Context, mem *CreateMemoryResponse, msg MemoryMessage) string {
+	// A standalone note remains independent even if the host binds a session.
+	if msg.Origin == MemoryAgentOriginAgent {
+		return ""
+	}
 	if s == nil || s.memories == nil || s.memories.docEngine == nil || mem == nil || msg.SessionID == "" {
 		return ""
 	}

@@ -31,8 +31,16 @@ type MemoryConnector interface {
 	GetMemory(ctx context.Context, memoryID, id string) (*service.MemoryAgentRecord, *service.MemoryAgentError)
 }
 
-// MemoryEntryOptions configures the Memory MCP entrypoint.
+// MemoryWriteConnector saves a Raw in the host-bound memory.
+type MemoryWriteConnector interface {
+	AddMemory(context.Context, string, *service.MemoryRawWriteRequest) (*service.MemoryRawWriteReceipt, *service.MemoryAgentError)
+}
+
+// MemoryEntryOptions contains trusted host defaults, never model arguments.
 type MemoryEntryOptions struct {
+	AgentID          string
+	SessionID        string
+	UserID           string
 	MemoryID         string
 	MaxResponseBytes int
 }
@@ -79,6 +87,47 @@ func registerMemoryToolGroup(server *sdk.Server, connector MemoryConnector, opts
 		t := tool
 		allowed[t.Name] = struct{}{}
 		switch t.Name {
+		case "memory_add":
+			server.AddTool(t, func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+				var input struct {
+					Content *string `json:"content"`
+				}
+				dec := json.NewDecoder(bytes.NewReader(normalizeToolArguments(req.Params.Arguments)))
+				dec.DisallowUnknownFields()
+				if err := dec.Decode(&input); err != nil || input.Content == nil || strings.TrimSpace(*input.Content) == "" {
+					return memoryToolErrorResult(service.NewMemoryAgentInvalidArgumentError("Only non-whitespace content is accepted.")), nil
+				}
+				if err := dec.Decode(new(any)); err != io.EOF {
+					return memoryToolErrorResult(service.NewMemoryAgentInvalidArgumentError("Unexpected trailing JSON data.")), nil
+				}
+				key := ""
+				if value, ok := req.Params.Meta["ragflow.io/idempotencyKey"]; ok {
+					var valid bool
+					key, valid = value.(string)
+					if !valid {
+						return memoryToolErrorResult(service.NewMemoryAgentInvalidArgumentError("Invalid explicit idempotency key.")), nil
+					}
+					if err := service.ValidateMemoryOperationKey(key); err != nil {
+						return memoryToolErrorResult(err), nil
+					}
+				}
+				if targetMemoryID == "" {
+					return memoryToolErrorResult(service.NewMemoryAgentScopeUnavailableError()), nil
+				}
+				writer, ok := connector.(MemoryWriteConnector)
+				if !ok {
+					return memoryToolErrorResult(service.NewMemoryAgentError(service.MemoryAgentErrUnavailable, "Memory writer is unavailable.", true)), nil
+				}
+				entryAgent := opts.AgentID
+				if entryAgent == "" {
+					entryAgent = "mcp"
+				}
+				result, err := writer.AddMemory(ctx, targetMemoryID, &service.MemoryRawWriteRequest{Content: input.Content, Origin: "agent", IdempotencyKey: key, AgentID: entryAgent, SessionID: opts.SessionID, UserID: opts.UserID})
+				if err != nil {
+					return memoryToolErrorResult(err), nil
+				}
+				return memoryToolSuccessResult(ctx, result, maxBytes), nil
+			})
 		case "memory_search":
 			server.AddTool(t, func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 				rawArgs := normalizeToolArguments(req.Params.Arguments)

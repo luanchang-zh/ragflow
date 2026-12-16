@@ -14,39 +14,6 @@
 //  limitations under the License.
 //
 
-// memory_message_service.go — real MemorySaver implementation.
-//
-// queue_save_to_memory_task has this contract:
-//
-//	queue_save_to_memory_task(
-//	    memory_ids: list[str],
-//	    message_dict: dict,
-//	) -> (not_found_memory, failed_memory)
-//
-// Go equivalent:
-//
-//	type QueueSaveResult struct {
-//	    NotFound []string
-//	    Failed   []MemoryFailure
-//	}
-//
-//	func (s *MemoryMessageService) queueSaveToMemoryTask(
-//	    ctx context.Context,
-//	    memoryIDs []string,
-//	    msg MemoryMessage,
-//	) (*QueueSaveResult, error)
-//
-// The function is the entry point the Message component calls
-// after a conversation turn when `memory_save=true` is set. It
-// must:
-//
-//  1. For each memory id: look up the Memory (via MemoryService).
-//  2. Generate a raw_message_id from Redis auto-increment (namespace "memory").
-//  3. Build the raw_message envelope (mirrors Python:344-386).
-//  4. Insert the UI Task and durable MemoryTask rows atomically.
-//  5. Call embed_and_save on the memory + [raw_message].
-//  6. Publish a task-id wake-up for the async extractor.
-//  7. Return not-found + failed lists.
 package service
 
 import (
@@ -81,6 +48,8 @@ import (
 //	  "agent_response": str,
 //	}
 type MemoryMessage struct {
+	Content       string
+	Origin        string
 	UserID        string
 	AgentID       string
 	SessionID     string
@@ -121,9 +90,10 @@ func (m MemoryMessage) turns() []MemoryTurn {
 // falls back to it when a fact does not say when it happened.
 func (m MemoryMessage) lastTurnAt() string {
 	last := m.CreatedAt
+	lastTime, _ := parseMemoryTimestamp(last)
 	for _, turn := range m.Turns {
-		if turn.CreatedAt > last {
-			last = turn.CreatedAt
+		if at, err := parseMemoryTimestamp(turn.CreatedAt); err == nil && (lastTime.IsZero() || at.After(lastTime)) {
+			last, lastTime = turn.CreatedAt, at
 		}
 	}
 	return last
@@ -206,6 +176,9 @@ func buildTranscriptMessages(
 	ctx context.Context, kv *kvrocks.Client, memoryID string, msg MemoryMessage,
 ) []map[string]any {
 	content := renderTranscript(msg.turns())
+	if msg.Origin == MemoryAgentOriginAgent {
+		content = msg.Content
+	}
 	chunks := splitTranscriptChunks(content)
 	if len(chunks) == 0 {
 		return nil
@@ -357,16 +330,9 @@ func NewMemoryMessageService(memories *MemoryService) *MemoryMessageService {
 	return svc
 }
 
-// queueSaveToMemoryTask runs the memory-persistence flow for the
-// permission-filtered memory IDs and message. See the package comment for the
-// step-by-step contract. The function is synchronous — the Python
-// async version awaits `embed_and_save` and Redis calls; this Go port does the
-// same work synchronously from the HTTP request path.
-//
-// Returned QueueSaveResult has NotFound / Failed populated for
-// the per-memory outcomes. The outer error is reserved for
-// call-level failures (e.g. invalid input); per-memory failures
-// go into Failed, mirroring the Python tuple shape.
+// queueSaveToMemoryTask saves a conversation to each authorized memory.
+// Backends with deferred embeddings persist the Raw before making any
+// compilation task available. Other backends embed the message inline.
 func (s *MemoryMessageService) queueSaveToMemoryTask(ctx context.Context, memoryIDs []string, msg MemoryMessage) (*QueueSaveResult, error) {
 	if len(memoryIDs) == 0 {
 		return &QueueSaveResult{}, nil
@@ -393,45 +359,27 @@ func (s *MemoryMessageService) queueSaveToMemoryTask(ctx context.Context, memory
 			}
 			continue
 		}
-		// (2) + (3) build the raw_message envelope. The Go port
-		// keeps the same field set as Python:344-386 so the
-		// downstream extractor can consume the row without
-		// schema changes.
 		rawMessageID := generateRawMessageID(ctx, s.kvrocksClient)
+		if supportsModelIndependentRaw(s.memories.docEngine) {
+			if err := s.memories.saveLegacyRaw(ctx, mem, rawMessageID, msg); err != nil {
+				res.Failed = append(res.Failed, MemoryFailure{MemoryID: memoryID, FailMsg: err.Error()})
+			}
+			continue
+		}
 		rawMessage := buildRawMessage(rawMessageID, memoryID, msg)
-		task, memoryTask := buildMemoryTaskRecords(rawMessageID, memoryID, msg)
-		if err := s.insertMemoryTask(ctx, task, memoryTask); err != nil {
-			res.Failed = append(res.Failed, MemoryFailure{
-				MemoryID: memoryID,
-				FailMsg:  fmt.Sprintf("task insert: %s", err.Error()),
-			})
-			continue
-		}
-
-		if transcripts := buildTranscriptMessages(ctx, s.kvrocksClient, memoryID, msg); len(transcripts) > 0 {
-			// Best-effort: a chunk store failure degrades the transcript channel,
-			// never the ingestion the extraction depends on.
-			if err := s.embedAndSaveMessages(ctx, mem, transcripts); err != nil {
-				common.Warn(fmt.Sprintf("memory: store transcript chunks for %s failed: %v", memoryID, err))
-			}
-		}
 		if err := s.embedAndSave(ctx, mem, rawMessage); err != nil {
-			failure := fmt.Errorf("store raw memory message: %w", err)
-			failed, failErr := s.memoryTaskDAO.MarkUnclaimedFailed(ctx, s.memories.db, task.ID, failure.Error())
-			if failErr != nil {
-				failure = errors.Join(failure, fmt.Errorf("mark memory task failed: %w", failErr))
-			} else if !failed {
-				failure = errors.Join(failure, errors.New("memory task was claimed before raw message storage completed"))
-			}
-			res.Failed = append(res.Failed, MemoryFailure{
-				MemoryID: memoryID,
-				FailMsg:  failure.Error(),
-			})
+			res.Failed = append(res.Failed, MemoryFailure{MemoryID: memoryID, FailMsg: err.Error()})
 			continue
 		}
-
-		if err = publishMemoryTaskWakeup(ctx, s.taskPublisher, s.tierResolver, mem.TenantID, task.ID); err != nil {
-			common.Warn(fmt.Sprintf("memory: initial task wake-up failed; reconciler will retry: %v", err))
+		if len(resolveMemoryCompileKinds(mem.MemoryType)) > 0 {
+			task, memoryTask := buildMemoryTaskRecords(rawMessageID, memoryID, msg)
+			if err := s.insertMemoryTask(ctx, task, memoryTask); err != nil {
+				res.Failed = append(res.Failed, MemoryFailure{MemoryID: memoryID, FailMsg: err.Error()})
+				continue
+			}
+			if err := publishMemoryTaskWakeup(ctx, s.taskPublisher, s.tierResolver, mem.TenantID, task.ID); err != nil {
+				common.Warn("memory: wake-up failed; reconciler will retry")
+			}
 		}
 	}
 	return res, nil
@@ -478,11 +426,22 @@ func (s *MemoryMessageService) ReconcileMemoryTasks(ctx context.Context, limit i
 		return errors.New("memory task publisher is not initialized")
 	}
 
+	// An unavailable Raw must not suppress wake-ups for already committed tasks.
+	var reconcileErr error
+	if s.memories.db.Migrator().HasTable(&entity.MemoryWriteOperation{}) {
+		reconcileErr = s.memories.ReconcileRawWrites(ctx, limit)
+	}
+	if s.memories.db.Migrator().HasTable(&entity.MemoryRawSource{}) {
+		vectorCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if err := s.memories.ReconcileRawVectors(vectorCtx, limit); err != nil {
+			common.Warn("memory: raw vectors remain pending")
+		}
+		cancel()
+	}
 	tasks, err := s.memoryTaskDAO.ListDue(ctx, s.memories.db, memoryNow(), limit)
 	if err != nil {
-		return fmt.Errorf("memory: list due tasks: %w", err)
+		return errors.Join(reconcileErr, fmt.Errorf("memory: list due tasks: %w", err))
 	}
-	var reconcileErr error
 	// Per-pass cache so repeated tasks for the same memory look the config up
 	// once, not once per task.
 	tenantByMemory := make(map[string]string)
@@ -713,19 +672,29 @@ func buildRawMessage(
 	// so the raw row stays readable and a re-extraction anchors the same way the
 	// first pass did.
 	content := renderTranscript(msg.turns())
+	if msg.Origin == MemoryAgentOriginAgent {
+		content = msg.Content
+	}
 	// valid_at is stamped as server-local wall clock, not UTC. A turn that says
 	// when it happened keeps its own time so imported history lands in the right
 	// window; only a live turn falls back to the moment it was written. A batch
 	// is anchored to its newest turn.
 	now := memoryNow()
 	if anchor := msg.lastTurnAt(); anchor != "" {
-		if parsed, err := time.ParseInLocation(memoryTimeLayout, anchor, time.Local); err == nil && isValidMemoryTime(parsed) {
+		if parsed, err := parseMemoryTimestamp(anchor); err == nil {
 			now = parsed
 		}
 	}
 	validAt := now.Format(memoryTimeLayout)
+	if msg.Origin == MemoryAgentOriginAgent || msg.Origin == MemoryAgentOriginHook {
+		validAt = msg.lastTurnAt()
+		if validAt == "" {
+			validAt = now.Format(time.RFC3339Nano)
+		}
+	}
 	return map[string]any{
 		"message_id":   rawMessageID,
+		"origin":       msg.Origin,
 		"message_type": "raw",
 		"source_id":    0,
 		"memory_id":    memoryID,

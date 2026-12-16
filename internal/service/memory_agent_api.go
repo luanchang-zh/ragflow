@@ -136,7 +136,7 @@ func (e *MemoryAgentError) CommonErrorCode() common.ErrorCode {
 		return common.CodeNotFound
 	case MemoryAgentErrAccessDenied:
 		return common.CodeForbidden
-	case MemoryAgentErrPipelineDisabled, MemoryAgentErrScopeUnavailable:
+	case MemoryAgentErrPipelineDisabled, MemoryAgentErrScopeUnavailable, MemoryAgentErrIdempotencyConflict:
 		return common.CodeConflict
 	case MemoryAgentErrPayloadTooLarge:
 		return common.CodeBadRequest
@@ -677,6 +677,11 @@ func (s *MemoryService) GetAgentMemoryMessage(ctx context.Context, memoryID, raw
 		return nil, NewMemoryAgentError(MemoryAgentErrUnavailable, "message store is not initialized", true)
 	}
 
+	if readable, err := s.rawSourceReadable(ctx, memory.ID, messageID); err != nil {
+		return nil, NewMemoryAgentError(MemoryAgentErrUnavailable, "Failed to check source visibility.", true)
+	} else if !readable {
+		return nil, NewMemoryAgentNotFoundError()
+	}
 	indexName := MemoryIndexName(memory.TenantID)
 	docID := fmt.Sprintf("%s_%d", memory.ID, messageID)
 	res, err := s.docEngine.GetChunk(ctx, indexName, docID, []string{memory.ID})
@@ -840,6 +845,11 @@ func (s *MemoryService) searchAgentRawMemory(ctx context.Context, memory *entity
 			continue
 		}
 		idNum, hasIDNum := memoryAgentRowNumericID(chunk)
+		if readable, err := s.rawSourceReadable(ctx, memory.ID, idNum); err != nil {
+			return nil, NewMemoryAgentError(MemoryAgentErrUnavailable, "Failed to check raw source visibility.", true)
+		} else if !readable {
+			continue
+		}
 		idStr := memoryAgentRowIDString(chunk, idNum)
 		if idStr == "" {
 			continue
@@ -1217,7 +1227,9 @@ func memoryAgentRawSelectFields(docEngine engine.DocEngine) []string {
 		"valid_at", "mentioned_at", "invalid_at", "forget_at", "status", "content",
 	}
 	switch engine.Type(docEngine) {
-	case engine.EngineInfinity, engine.EngineOceanBase, engine.EngineSeekDB, engine.EngineSereneDB, engine.EngineVastbase, engine.EngineOpenGauss:
+	case engine.EngineInfinity:
+		return append(fields, "origin_kwd")
+	case engine.EngineOceanBase, engine.EngineSeekDB, engine.EngineSereneDB, engine.EngineVastbase, engine.EngineOpenGauss:
 		return fields
 	default:
 		return append(fields, "origin")

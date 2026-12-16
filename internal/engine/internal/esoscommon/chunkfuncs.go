@@ -526,6 +526,7 @@ func MemoryMessageExtraProperties() map[string]interface{} {
 		"fact_type_kwd": map[string]interface{}{
 			"type": "keyword",
 		},
+		"raw_input_json": map[string]interface{}{"type": "text", "index": false},
 		"origin_kwd": map[string]interface{}{
 			"type": "keyword",
 		},

@@ -34,25 +34,31 @@ import (
 // MCPServerHandler handles MCP protocol requests (JSON-RPC over HTTP).
 // It exposes RAGFlow capabilities as MCP tools to external AI clients.
 type MCPServerHandler struct {
-	listDatasetsFunc       func(ctx context.Context, page, pageSize int, orderby string, desc bool) ([]map[string]interface{}, int64, error)
-	listChatsFunc          func(ctx context.Context, page, pageSize int, orderby string, desc bool) ([]map[string]interface{}, int64, error)
-	retrievalFunc          func(ctx context.Context, req mcp.RetrievalRequest) (string, error)
-	memoryService          *service.MemoryService
-	memoryID               string
-	memoryMaxResponseBytes int
+	listDatasetsFunc func(ctx context.Context, page, pageSize int, orderby string, desc bool) ([]map[string]interface{}, int64, error)
+	listChatsFunc    func(ctx context.Context, page, pageSize int, orderby string, desc bool) ([]map[string]interface{}, int64, error)
+	retrievalFunc    func(ctx context.Context, req mcp.RetrievalRequest) (string, error)
+	memoryService    *service.MemoryService
+	memoryOptions    mcp.MemoryEntryOptions
 }
 
-// SetMemoryService attaches the MemoryService and trusted target memory ID for /api/v1/mcp/memory.
-func (h *MCPServerHandler) SetMemoryService(memoryService *service.MemoryService, memoryID string) {
+// SetMemoryService attaches the MemoryService and trusted host binding for /api/v1/mcp/memory.
+func (h *MCPServerHandler) SetMemoryService(memoryService *service.MemoryService, cfg config.MCPConfig) {
 	if h == nil {
 		return
 	}
 	h.memoryService = memoryService
-	h.memoryID = memoryID
+	h.memoryOptions = mcp.MemoryEntryOptions{MemoryID: cfg.MemoryID, AgentID: cfg.MemoryAgentID, SessionID: cfg.MemorySessionID, UserID: cfg.MemoryUserID}
 }
 
 type memoryServiceMCPConnector struct {
 	memoryService *service.MemoryService
+}
+
+func (c memoryServiceMCPConnector) AddMemory(ctx context.Context, memoryID string, req *service.MemoryRawWriteRequest) (*service.MemoryRawWriteReceipt, *service.MemoryAgentError) {
+	if c.memoryService == nil {
+		return nil, service.NewMemoryAgentError(service.MemoryAgentErrUnavailable, "Memory service is unavailable.", true)
+	}
+	return c.memoryService.SaveRawMemory(ctx, memoryID, req)
 }
 
 func (c memoryServiceMCPConnector) SearchMemory(ctx context.Context, memoryID string, req *service.MemoryAgentSearchRequest) (*service.MemoryAgentSearchResponse, *service.MemoryAgentError) {
@@ -155,10 +161,7 @@ func (h *MCPServerHandler) HandleMemoryMCP(c *gin.Context) {
 		return userID, nil
 	}, func() mcp.MemoryConnector {
 		return memoryServiceMCPConnector{memoryService: h.memoryService}
-	}, mcp.MemoryEntryOptions{
-		MemoryID:         h.memoryID,
-		MaxResponseBytes: h.memoryMaxResponseBytes,
-	}, mcp.Options{StreamableHTTP: true, JSONResponse: true})
+	}, h.memoryOptions, mcp.Options{StreamableHTTP: true, JSONResponse: true})
 	defer hdl.Close()
 	request := c.Request.Clone(c.Request.Context())
 	request.URL.Path = "/mcp/memory"

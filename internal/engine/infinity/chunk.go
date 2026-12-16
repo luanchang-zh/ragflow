@@ -92,6 +92,9 @@ func chunkMappingFileName(baseName, datasetID, configured string) string {
 }
 
 func (e *Engine) createChunkStoreWithDB(db *infinity.Database, baseName, datasetID string, vectorSize int, parserID, language string) error {
+	if isMemoryIndexName(baseName) && vectorSize <= 0 {
+		return fmt.Errorf("memory vector size must be positive, got %d", vectorSize)
+	}
 	vecSize := vectorSize
 
 	// Determine table name and mapping file based on index type
@@ -334,6 +337,8 @@ var memoryRowExtraColumns = []struct {
 	Type    string
 	Default interface{}
 }{
+	{Name: "origin_kwd", Type: "varchar", Default: ""},
+	{Name: "raw_input_json", Type: "varchar", Default: ""},
 	{Name: "fact_type_kwd", Type: "varchar", Default: ""},
 	{Name: "consolidated_at", Type: "varchar", Default: ""},
 	{Name: "consolidation_failed_at", Type: "varchar", Default: ""},
@@ -2292,6 +2297,10 @@ func memoryMessageStatusInt(value interface{}) int {
 // mapMemoryMessageStorageFields renames the logical message fields onto the
 // message mapping's storage columns.
 func mapMemoryMessageStorageFields(row map[string]interface{}) {
+	if val, ok := row["origin"]; ok {
+		row["origin_kwd"] = val
+		delete(row, "origin")
+	}
 	if val, ok := row["message_type"]; ok {
 		row["message_type_kwd"] = val
 		delete(row, "message_type")
@@ -2341,6 +2350,7 @@ func normalizeMemoryMessageRows(rows []map[string]interface{}) {
 // to rescue it (3069/3030).
 func shapeMemoryMessageRow(chunk map[string]interface{}, embeddingCols [][2]interface{}) map[string]interface{} {
 	row := transformChunkFields(chunk, embeddingCols)
+	mapMemoryMessageStorageFields(row)
 	delete(row, "doc_id")
 	delete(row, "kb_id")
 	for key, value := range row {

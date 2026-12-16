@@ -20,9 +20,11 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"strconv"
@@ -596,6 +598,21 @@ type AddMessageTurnRequest struct {
 //   - agent_response (required): Agent response
 //   - user_id (optional): User ID
 func (h *MemoryHandler) AddMessage(c *gin.Context) {
+	body, readErr := io.ReadAll(io.LimitReader(c.Request.Body, service.MemoryWriteMaxRequestBytes+1))
+	if readErr != nil || len(body) > service.MemoryWriteMaxRequestBytes {
+		respondMemoryAgentError(c, service.NewMemoryAgentPayloadTooLargeError())
+		return
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) == nil {
+		for _, field := range []string{"origin", "content", "idempotency_key"} {
+			if _, ok := fields[field]; ok {
+				h.addRawMessage(c, body)
+				return
+			}
+		}
+	}
+	c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	common.StartOperationLog(c, "request_memory_message_add")
 	defer common.FinishOperationLog(c)
 
@@ -674,11 +691,7 @@ func (h *MemoryHandler) AddMessage(c *gin.Context) {
 	}
 	// A batch is anchored to its newest turn so relative dates in the last
 	// exchange resolve against the session's own clock.
-	for _, turn := range turns {
-		if turn.CreatedAt > msg.CreatedAt {
-			msg.CreatedAt = turn.CreatedAt
-		}
-	}
+	msg.CreatedAt = service.LatestMemoryTurnAt(msg)
 
 	ok, message, err := h.memoryService.AddMessage(c.Request.Context(), []string(reqBody.MemoryIDs), msg)
 	if err != nil || !ok {

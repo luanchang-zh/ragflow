@@ -127,6 +127,7 @@ type memoryCLIRecord struct {
 
 // MemoryCLIEnv allows tests to inject environment, config dir, and HTTP transport.
 type MemoryCLIEnv struct {
+	Stdin         io.Reader
 	LookupEnv     func(string) (string, bool)
 	UserConfigDir func() (string, error)
 	HTTPClient    *http.Client
@@ -216,7 +217,7 @@ func RunMemoryCLIWithEnv(args []string, stdout, stderr io.Writer, env MemoryCLIE
 	}
 
 	if !foundMemory || len(subArgs) == 0 {
-		fmt.Fprintln(stderr, "Error: missing memory subcommand (expected: search, get).")
+		fmt.Fprintln(stderr, "Error: missing memory subcommand (expected: add, search, get).")
 		return 2
 	}
 
@@ -224,18 +225,21 @@ func RunMemoryCLIWithEnv(args []string, stdout, stderr io.Writer, env MemoryCLIE
 	case "--help", "-h":
 		printMemoryCLIUsage(stdout)
 		return 0
+	case "add":
+		return runMemoryAddCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
 	case "search":
 		return runMemorySearchCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
 	case "get":
 		return runMemoryGetCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
 	default:
-		fmt.Fprintf(stderr, "Error: unknown memory subcommand %q (expected: search, get).\n", subArgs[0])
+		fmt.Fprintf(stderr, "Error: unknown memory subcommand %q (expected: add, search, get).\n", subArgs[0])
 		return 2
 	}
 }
 
 func printMemoryCLIUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage:
+  ragflow-cli memory add (--content TEXT | --file PATH | --file - | --retry OPERATION_ID) [--output json|plain] [--config PATH]
   ragflow-cli memory search [query] [--scope facts|raw] [--limit N] [--preview-chars N] [--output json|plain] [--config PATH]
   ragflow-cli memory get <id> [--output json|plain] [--config PATH]
 

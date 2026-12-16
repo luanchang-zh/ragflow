@@ -1118,6 +1118,9 @@ func (s *MemoryService) ForgetMessage(ctx context.Context, memoryID string, mess
 		return errors.New("message store is not initialized")
 	}
 
+	if err := s.transitionRawSource(ctx, memory, messageID, false, true); err != nil {
+		return err
+	}
 	// forget_at is stamped as server-local wall clock, not UTC. forget_at_flt
 	// below is a Unix millisecond value and therefore zone-independent.
 	now := memoryNow()
@@ -1153,7 +1156,7 @@ func (s *MemoryService) ForgetMessage(ctx context.Context, memoryID string, mess
 // may differ for API-token callers.
 func (s *MemoryService) AddMessage(ctx context.Context, memoryIDs []string, msg MemoryMessage) (bool, string, error) {
 	requestedMemoryIDs := splitFilterValues(memoryIDs)
-	memories, err := s.filterAccessibleMemories(ctx, memoryIDs)
+	memories, err := s.filterWritableMemories(ctx, memoryIDs)
 	if err != nil {
 		return false, err.Error(), err
 	}
@@ -1188,7 +1191,7 @@ func (s *MemoryService) AddMessage(ctx context.Context, memoryIDs []string, msg 
 }
 
 func (s *MemoryService) saveAgentMessage(ctx context.Context, memoryIDs []string, msg MemoryMessage) (bool, string, error) {
-	memories, err := s.filterAccessibleMemories(ctx, memoryIDs)
+	memories, err := s.filterWritableMemories(ctx, memoryIDs)
 	if err != nil {
 		return false, err.Error(), err
 	}
@@ -1280,6 +1283,9 @@ func (s *MemoryService) UpdateMessageStatus(ctx context.Context, memoryID string
 	if message == nil {
 		return false, &ResourceNotFoundError{Resource: "Message", ID: messageDocID}
 	}
+	if err := s.transitionRawSource(ctx, memory, messageID, status, false); err != nil {
+		return false, err
+	}
 	statusValue := 0
 	if status {
 		statusValue = 1
@@ -1327,6 +1333,7 @@ func (s *MemoryService) GetMessageContent(ctx context.Context, memoryID string, 
 	if !ok {
 		return nil, fmt.Errorf("unexpected message content type %T", res)
 	}
+	delete(message, "raw_input_json")
 	return common.ConvertFloatsToPyFormat(message).(map[string]interface{}), nil
 }
 

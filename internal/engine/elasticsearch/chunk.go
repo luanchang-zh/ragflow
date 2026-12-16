@@ -49,6 +49,10 @@ func (e *Engine) CreateChunkStore(ctx context.Context, baseName, datasetID strin
 		return fmt.Errorf("index name cannot be empty")
 	}
 
+	if strings.HasPrefix(baseName, "memory_") && vectorSize <= 0 {
+		return fmt.Errorf("memory vector size must be positive, got %d", vectorSize)
+	}
+
 	// Check if index already exists
 	exists, err := e.indexExists(ctx, baseName)
 	if err != nil {

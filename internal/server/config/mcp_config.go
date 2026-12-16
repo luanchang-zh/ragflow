@@ -27,15 +27,18 @@ import (
 
 // MCPConfig configures the API server's optional standalone MCP listener.
 type MCPConfig struct {
-	Enabled        bool
-	Host           string
-	Port           int
-	LaunchMode     string
-	HostAPIKey     string
-	MemoryID       string
-	SSE            bool
-	StreamableHTTP bool
-	JSONResponse   bool
+	Enabled         bool
+	Host            string
+	Port            int
+	LaunchMode      string
+	HostAPIKey      string
+	MemoryID        string
+	MemoryAgentID   string
+	MemorySessionID string
+	MemoryUserID    string
+	SSE             bool
+	StreamableHTTP  bool
+	JSONResponse    bool
 }
 
 func (c *Config) parseMCPConfig(v *viper.Viper) error {
@@ -55,15 +58,18 @@ func (c *Config) parseMCPConfig(v *viper.Viper) error {
 		return fmt.Errorf("invalid MCP port: %s", value("port", "9382"))
 	}
 	mcp := MCPConfig{
-		Enabled:        parseMCPBool(value("enabled", "false")),
-		Host:           value("host", "127.0.0.1"),
-		Port:           port,
-		LaunchMode:     value("launch_mode", "self-host"),
-		HostAPIKey:     value("host_api_key", ""),
-		MemoryID:       strings.TrimSpace(value("memory_id", "")),
-		SSE:            parseMCPBool(value("transport_sse_enabled", "true")),
-		StreamableHTTP: parseMCPBool(value("transport_streamable_enabled", "true")),
-		JSONResponse:   parseMCPBool(value("json_response", "true")),
+		Enabled:         parseMCPBool(value("enabled", "false")),
+		Host:            value("host", "127.0.0.1"),
+		Port:            port,
+		LaunchMode:      value("launch_mode", "self-host"),
+		HostAPIKey:      value("host_api_key", ""),
+		MemoryID:        strings.TrimSpace(value("memory_id", "")),
+		MemoryAgentID:   strings.TrimSpace(value("memory_agent_id", "")),
+		MemorySessionID: strings.TrimSpace(value("memory_session_id", "")),
+		MemoryUserID:    strings.TrimSpace(value("memory_user_id", "")),
+		SSE:             parseMCPBool(value("transport_sse_enabled", "true")),
+		StreamableHTTP:  parseMCPBool(value("transport_streamable_enabled", "true")),
+		JSONResponse:    parseMCPBool(value("json_response", "true")),
 	}
 	if mcp.LaunchMode != "self-host" && mcp.LaunchMode != "host" {
 		return fmt.Errorf("invalid MCP mode: %s", mcp.LaunchMode)

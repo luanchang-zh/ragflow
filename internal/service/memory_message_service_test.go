@@ -109,10 +109,9 @@ func TestQueueSaveToMemoryTaskClassifiesMemoryLookupErrors(t *testing.T) {
 	})
 }
 
-// TestQueueSaveToMemoryTaskMarksDurableTaskFailedWhenRawStorageFails verifies
-// task state exists before raw storage and records a visible terminal outcome
-// when that storage cannot start.
-func TestQueueSaveToMemoryTaskMarksDurableTaskFailedWhenRawStorageFails(t *testing.T) {
+// TestQueueSaveToMemoryTaskDoesNotCreateTaskWhenRawStorageFails verifies
+// a failed Raw write never exposes a claimable extraction task.
+func TestQueueSaveToMemoryTaskDoesNotCreateTaskWhenRawStorageFails(t *testing.T) {
 	db := testutil.SetupTestDB(t, &entity.User{}, &entity.Memory{}, &entity.Task{}, &entity.MemoryTask{})
 	cleanup := testutil.ReplaceDBForTest(t, db)
 	defer cleanup()
@@ -145,19 +144,12 @@ func TestQueueSaveToMemoryTaskMarksDurableTaskFailedWhenRawStorageFails(t *testi
 		t.Fatalf("published messages = %d, want none after raw-storage failure", len(publisher.messages))
 	}
 
-	var memoryTask entity.MemoryTask
-	if err = db.First(&memoryTask).Error; err != nil {
-		t.Fatalf("load memory task: %v", err)
+	var count int64
+	if err := db.Model(&entity.MemoryTask{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("tasks created before Raw: count=%d err=%v", count, err)
 	}
-	if memoryTask.State != entity.MemoryTaskStateFailed || !strings.Contains(memoryTask.LastError, "message store is not initialized") {
-		t.Fatalf("memory task state/error = %q/%q, want failed raw-storage error", memoryTask.State, memoryTask.LastError)
-	}
-	var task entity.Task
-	if err = db.First(&task, "id = ?", memoryTask.TaskID).Error; err != nil {
-		t.Fatalf("load generic task: %v", err)
-	}
-	if task.Progress != -1 || task.ProgressMsg == nil || !strings.Contains(*task.ProgressMsg, "message store is not initialized") {
-		t.Fatalf("generic task progress/message = %v/%v, want visible raw-storage failure", task.Progress, task.ProgressMsg)
+	if err := db.Model(&entity.Task{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("UI tasks created before Raw: count=%d err=%v", count, err)
 	}
 }
 

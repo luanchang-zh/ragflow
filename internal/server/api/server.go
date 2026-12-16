@@ -120,7 +120,7 @@ func Run(ctx context.Context, serverName string, arguments *bootstrap.ServerArgs
 	// (ragflow_retrieval, ragflow_list_datasets, ragflow_list_chats) to
 	// external AI clients via JSON-RPC over HTTP.
 	mcpServerHandler := handler.NewMCPServerHandler(datasetsService, chatService)
-	mcpServerHandler.SetMemoryService(memoryService, globalConfig.GetAPIServerConfig().MCP.MemoryID)
+	mcpServerHandler.SetMemoryService(memoryService, globalConfig.GetAPIServerConfig().MCP)
 	skillSearchHandler := handler.NewSkillSearchHandler(docEngine, documentService)
 	providerHandler := handler.NewProviderHandler(userService, modelProviderService, modelCallService)
 	agentService := agentServices.AgentService

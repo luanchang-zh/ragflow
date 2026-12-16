@@ -1,5 +1,103 @@
 [
   {
+    "name": "memory_add",
+    "description": "Save a complete text as a new raw memory. Repeating an unkeyed call may save another record. Verify an unknown outcome before resubmitting.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "outputSchema": {
+      "$defs": {
+        "Error": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "\\S"
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "retryable": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "retryable"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "additionalProperties": false
+        },
+        "Success": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "raw"
+            },
+            "origin": {
+              "enum": [
+                "agent",
+                "hook"
+              ]
+            },
+            "status": {
+              "const": "saved"
+            },
+            "deduplicated": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id",
+            "type",
+            "origin",
+            "status",
+            "deduplicated"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Success"
+        },
+        {
+          "$ref": "#/$defs/Error"
+        }
+      ]
+    }
+  },
+  {
     "name": "memory_search",
     "description": "Search facts and observations by default; omit query to browse recent records. Set scope=raw to browse recent raw records (omit query) or run tokenized keyword search over raw records (non-empty query). Use memory_get to read full records by ID.",
     "inputSchema": {

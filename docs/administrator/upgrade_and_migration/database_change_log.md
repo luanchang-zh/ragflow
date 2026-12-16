@@ -57,6 +57,11 @@ check still applies. Identity snapshots follow the sync log's retention. Retaine
 depend on live resources; existing user-deletion and rebuild operations that
 remove whole sync logs keep their behavior.
 
+Migration `000009` creates `memory_write_operation` for idempotent receipts,
+`memory_raw_source` for visibility, versions and pending vectors, and
+`memory_raw_change` for ordered changes. It can be rerun after interruption.
+Existing messages remain in the document store without a history backfill.
+
 ### Historical baseline execution order
 
 The baseline runs from [the legacy migration wrapper](https://github.com/infiniflow/ragflow/blob/main/internal/migration/legacy.go).
@@ -64,7 +69,7 @@ The baseline runs from [the legacy migration wrapper](https://github.com/infinif
 1. `RunMigrations` — manual, idempotent steps plus the two versioned tenant model steps. This includes `migrateColumnWidths`, which widens `pipeline_operation_log.pipeline_title` (`ALGORITHM=COPY`), `tenant.name` (`ALGORITHM=INPLACE`), and the `tenant_*id` model-reference columns only when the existing column is narrower. Runs *before* `AutoMigrate` because it has to observe the legacy schema.
 2. `migrateIngestionLogRunIdentity` — ingestion log columns and indexes.
 3. `migrateUserTenantDuplicates` — deduplicates memberships before `AutoMigrate` creates their unique index.
-4. `AutoMigrate` — converges every ORM model, including the compilation queue tables. Existing MySQL `datetime` columns retain their stored fractional-second precision.
+4. `AutoMigrate` — converges every ORM model, including the compilation queue and raw memory tables. Existing MySQL `datetime` columns retain their stored fractional-second precision.
 5. `migrateConversationHistory` — runs *after* `AutoMigrate`, which creates the child tables it backfills.
 6. `migrateIngestionParserConfigs` — converts ingestion settings on datasets and documents, then invokes the existing `migrateKnowledgebaseParserConfig` cleanup. Both run after the conversation split so the shared marker cannot skip that split.
 7. `migrateTenantModelMaxTokens` — backfills model context windows before advancing the marker to its target.
@@ -113,6 +118,7 @@ Normal startup also runs `SeedCanvasTemplates` without a version gate. It seeds 
 | `000006` | Normalize stored image `parser_config` setups (`ocr_enabled` switch, `parse_method` engine token, `layout_recognizer`, `image_vision_model_id`) | Explicit migration runner |
 | `000007` | Record the source documents for dataset-version pages in Enterprise | Explicit migration runner (no-op in OSS) |
 | `000008` | Normalize stored XiaomiOCR PDF selections onto `parse_method` and `layout_recognizer` | Explicit migration runner |
+| `000009` | Track raw memory write operations, source state and ordered changes | Explicit migration runner |
 
 The two tenant model steps are cumulative: a database at `v0.26.0` still runs the `v0.27.2` step, and a database at or above `v0.27.2` runs neither.
 

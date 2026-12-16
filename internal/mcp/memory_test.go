@@ -113,8 +113,8 @@ func TestMemoryMCPEntrypointDiscoveryErrorsAndSchemas(t *testing.T) {
 	_, listResp := postJSONRPC(t, h, "/mcp/memory", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 	resultObj, _ := listResp["result"].(map[string]any)
 	rawTools, _ := resultObj["tools"].([]any)
-	if len(rawTools) != 2 {
-		t.Fatalf("tools/list count = %d, want 2; resp=%v", len(rawTools), listResp)
+	if len(rawTools) != 3 {
+		t.Fatalf("tools/list count = %d, want 3; resp=%v", len(rawTools), listResp)
 	}
 	names := make([]string, 0, len(rawTools))
 	for _, item := range rawTools {
@@ -123,8 +123,8 @@ func TestMemoryMCPEntrypointDiscoveryErrorsAndSchemas(t *testing.T) {
 		names = append(names, name)
 		assertEnglishOnly(t, "tool description "+name, toolMap["description"].(string))
 	}
-	if names[0] != "memory_search" || names[1] != "memory_get" {
-		t.Fatalf("tools = %v, want [memory_search memory_get]", names)
+	if names[0] != "memory_add" || names[1] != "memory_search" || names[2] != "memory_get" {
+		t.Fatalf("tools = %v, want [memory_add memory_search memory_get]", names)
 	}
 
 	// 2. Unknown JSON-RPC method -> top-level -32601.
@@ -137,7 +137,7 @@ func TestMemoryMCPEntrypointDiscoveryErrorsAndSchemas(t *testing.T) {
 	beforeCalls := stub.calls
 	for _, body := range []string{
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ragflow_retrieval","arguments":{"question":"hi"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"memory_add","arguments":{"content":"x"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wiki_get","arguments":{"id":"x"}}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"does_not_exist","arguments":{}}}`,
 		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"memory_search","arguments":[]}}`,
 		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"memory_search","arguments":"bad"}}`,
@@ -230,8 +230,8 @@ func TestMemoryMCPMissingMemoryIDAllowsDiscoveryAndReturnsScopeUnavailable(t *te
 
 	_, listResp := postJSONRPC(t, h, "/mcp/memory", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 2 {
-		t.Fatalf("tools/list with empty memory_id = %d, want 2", len(tools))
+	if len(tools) != 3 {
+		t.Fatalf("tools/list with empty memory_id = %d, want 3", len(tools))
 	}
 
 	for _, call := range []string{

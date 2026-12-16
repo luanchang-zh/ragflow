@@ -73,6 +73,9 @@ func NormalizeConversationAt(value string) (string, error) {
 		"2006-01-02",
 	} {
 		if parsed, err := time.ParseInLocation(layout, value, time.Local); err == nil && isValidMemoryTime(parsed) {
+			if _, err := time.Parse(time.RFC3339Nano, value); err == nil {
+				return value, nil
+			}
 			return parsed.Format(memoryTimeLayout), nil
 		}
 	}
@@ -429,6 +432,18 @@ func (s *MemoryMessageService) renewMemoryTaskLease(ctx context.Context, cancel 
 // resumeMemoryTask advances from the last durable checkpoint through
 // completion without consulting the generic task progress projection.
 func (s *MemoryMessageService) resumeMemoryTask(ctx context.Context, task *entity.MemoryTask, leaseOwner string) error {
+	if raw, _ := task.Input["raw_source"].(bool); raw {
+		return s.memories.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := lockRawTaskSource(tx, task); err != nil {
+				return err
+			}
+			return s.resumeMemoryTaskBody(ctx, task, leaseOwner)
+		})
+	}
+	return s.resumeMemoryTaskBody(ctx, task, leaseOwner)
+}
+
+func (s *MemoryMessageService) resumeMemoryTaskBody(ctx context.Context, task *entity.MemoryTask, leaseOwner string) error {
 	var (
 		msg         MemoryMessage
 		inputLoaded bool
@@ -438,7 +453,11 @@ func (s *MemoryMessageService) resumeMemoryTask(ctx context.Context, task *entit
 			return nil
 		}
 		var err error
-		msg, err = memoryMessageFromTaskInput(task.Input)
+		if raw, _ := task.Input["raw_source"].(bool); raw {
+			msg, err = s.loadRawTaskInput(ctx, task)
+		} else {
+			msg, err = memoryMessageFromTaskInput(task.Input)
+		}
 		if err != nil {
 			return fmt.Errorf("%w: decode task %s input: %v", errPermanentMemoryTask, task.TaskID, err)
 		}
@@ -645,6 +664,9 @@ func (s *MemoryMessageService) extractByLLM(ctx context.Context, mem *CreateMemo
 	// clock. A batched session renders as one multi-turn transcript, so a later
 	// turn can refine or contradict an earlier one inside a single extraction.
 	conversation := renderTranscript(msg.turns())
+	if msg.Origin == MemoryAgentOriginAgent {
+		conversation = msg.Content
+	}
 	// The compiler stamps provenance with the chunk id; the task id identifies
 	// the conversation, and each window adds its own index.
 	sourceID := taskID
@@ -772,7 +794,7 @@ func materializeMemoryExtraction(ctx context.Context, extracted []extractedMemor
 // moment extraction runs (a live turn).
 func memoryReferenceTime(msg MemoryMessage) time.Time {
 	if msg.CreatedAt != "" {
-		if parsed, err := time.ParseInLocation(memoryTimeLayout, msg.CreatedAt, time.Local); err == nil && isValidMemoryTime(parsed) {
+		if parsed, err := parseMemoryTimestamp(msg.CreatedAt); err == nil && isValidMemoryTime(parsed) {
 			return parsed
 		}
 	}
@@ -849,7 +871,7 @@ func memoryMessageFromTaskInput(input entity.JSONMap) (MemoryMessage, error) {
 	if msg.AgentID == "" {
 		return MemoryMessage{}, errors.New("agent_id is required")
 	}
-	if anchor := msg.lastTurnAt(); anchor > msg.CreatedAt {
+	if anchor := msg.lastTurnAt(); anchor != "" {
 		msg.CreatedAt = anchor
 	}
 	return msg, nil
