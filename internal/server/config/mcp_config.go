@@ -32,6 +32,7 @@ type MCPConfig struct {
 	Port           int
 	LaunchMode     string
 	HostAPIKey     string
+	MemoryID       string
 	SSE            bool
 	StreamableHTTP bool
 	JSONResponse   bool
@@ -59,6 +60,7 @@ func (c *Config) parseMCPConfig(v *viper.Viper) error {
 		Port:           port,
 		LaunchMode:     value("launch_mode", "self-host"),
 		HostAPIKey:     value("host_api_key", ""),
+		MemoryID:       strings.TrimSpace(value("memory_id", "")),
 		SSE:            parseMCPBool(value("transport_sse_enabled", "true")),
 		StreamableHTTP: parseMCPBool(value("transport_streamable_enabled", "true")),
 		JSONResponse:   parseMCPBool(value("json_response", "true")),

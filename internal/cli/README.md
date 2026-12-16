@@ -155,6 +155,24 @@ cat myskills/doc.md   # Show content of doc.md file
 cat datasets/kb1/document.pdf   # Error: cannot display binary file content
 ```
 
+### Memory Commands
+
+`memory search` and `memory get` resolve trusted configuration in strict precedence order:
+1. `--config <path>` (error if missing)
+2. `RAGFLOW_CONFIG_FILE` (error if missing)
+3. `<UserConfigDir>/ragflow/rf.yml` (optional when environment variables provide required settings)
+
+They never read `./rf.yml` implicitly from the current working directory. Value precedence is `environment variables > trusted config file > built-in defaults`:
+- `RAGFLOW_HOST`: full URL (`http(s)://host[:port][/path-prefix]`) or `host[:port]` (defaults to `http://127.0.0.1:9380`)
+- `RAGFLOW_API_KEY`: API key for Bearer authentication
+- `RAGFLOW_MEMORY_ID`: target memory ID
+
+```bash
+ragflow-cli memory search --scope raw --limit 5
+ragflow-cli memory search SearchFacts --scope raw --preview-chars 40
+ragflow-cli memory get 10001 --output plain
+```
+
 ## Command Examples
 
 ```sql

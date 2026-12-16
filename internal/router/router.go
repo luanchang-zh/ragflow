@@ -449,6 +449,7 @@ func (r *Router) Setup(engine *gin.Engine) {
 				memory.DELETE("/:memory_id", r.memoryHandler.DeleteMemory)
 				memory.GET("", r.memoryHandler.ListMemories)
 				memory.GET("/:memory_id/config", r.memoryHandler.GetMemoryConfig)
+				memory.POST("/:memory_id/search", r.memoryHandler.SearchAgentMemory)
 				memory.GET("/:memory_id/facts", r.memoryHandler.ListMemoryFacts)
 				memory.POST("/:memory_id/answer", r.memoryHandler.AnswerMemory)
 				memory.GET("/:memory_id/status", r.memoryHandler.GetMemoryStatus)
@@ -628,6 +629,7 @@ func (r *Router) Setup(engine *gin.Engine) {
 			// MCP server routes.
 			mcp := v1.Group("/mcp")
 			{
+				mcp.POST("/memory", ToggleMemory(), r.mcpServerHandler.HandleMemoryMCP)
 				mcp.POST("/servers", r.mcpHandler.CreateMCPServer)
 				mcp.GET("/servers", r.mcpHandler.ListMCPServers)
 				mcp.GET("/servers/:mcp_id", r.mcpHandler.GetMCPServer)

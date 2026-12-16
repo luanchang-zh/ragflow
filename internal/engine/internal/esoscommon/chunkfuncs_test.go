@@ -404,3 +404,36 @@ func TestMemoryMessageBasePropertiesCoverTheEnvelope(t *testing.T) {
 		t.Fatal("factory mapping dropped the vector field")
 	}
 }
+
+func TestMemoryMessageOriginFieldMappingAndNormalization(t *testing.T) {
+	extra := esoscommon.MemoryMessageExtraProperties()
+	originProp, ok := extra["origin_kwd"].(map[string]interface{})
+	if !ok || originProp["type"] != "keyword" {
+		t.Fatalf("origin_kwd extra property = %#v, want keyword mapping", extra["origin_kwd"])
+	}
+	for _, vf := range []esoscommon.VectorFieldSpec{esoscommon.ESVectorField, esoscommon.OSVectorField} {
+		mapping := esoscommon.GetMemoryMessageMapping(128, vf)
+		props, _ := mapping["mappings"].(map[string]interface{})["properties"].(map[string]interface{})
+		if _, exists := props["origin_kwd"]; !exists {
+			t.Fatalf("memory mapping (%s) missing origin_kwd", vf.Type)
+		}
+	}
+	if got := esoscommon.MapMemoryMessageESField("origin", false); got != "origin_kwd" {
+		t.Fatalf("MapMemoryMessageESField(origin) = %q, want origin_kwd", got)
+	}
+	doc := esoscommon.MapMemoryMessageToESDoc(map[string]interface{}{"id": "m1_1", "origin": "hook", "content": "hi"})
+	if doc["origin_kwd"] != "hook" {
+		t.Fatalf("MapMemoryMessageToESDoc origin_kwd = %v, want hook", doc["origin_kwd"])
+	}
+	if _, exists := doc["origin"]; exists {
+		t.Fatalf("MapMemoryMessageToESDoc should collapse origin into origin_kwd: %#v", doc)
+	}
+	chunks := []map[string]interface{}{{"origin_kwd": "agent", "content_ltks": "hello"}}
+	esoscommon.NormalizeMemoryMessageChunks(chunks)
+	if chunks[0]["origin"] != "agent" {
+		t.Fatalf("NormalizeMemoryMessageChunks origin = %v, want agent", chunks[0]["origin"])
+	}
+	if _, exists := chunks[0]["origin_kwd"]; exists {
+		t.Fatalf("origin_kwd should be deleted after normalize: %#v", chunks[0])
+	}
+}

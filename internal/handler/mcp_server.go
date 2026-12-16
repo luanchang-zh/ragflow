@@ -34,9 +34,39 @@ import (
 // MCPServerHandler handles MCP protocol requests (JSON-RPC over HTTP).
 // It exposes RAGFlow capabilities as MCP tools to external AI clients.
 type MCPServerHandler struct {
-	listDatasetsFunc func(ctx context.Context, page, pageSize int, orderby string, desc bool) ([]map[string]interface{}, int64, error)
-	listChatsFunc    func(ctx context.Context, page, pageSize int, orderby string, desc bool) ([]map[string]interface{}, int64, error)
-	retrievalFunc    func(ctx context.Context, req mcp.RetrievalRequest) (string, error)
+	listDatasetsFunc       func(ctx context.Context, page, pageSize int, orderby string, desc bool) ([]map[string]interface{}, int64, error)
+	listChatsFunc          func(ctx context.Context, page, pageSize int, orderby string, desc bool) ([]map[string]interface{}, int64, error)
+	retrievalFunc          func(ctx context.Context, req mcp.RetrievalRequest) (string, error)
+	memoryService          *service.MemoryService
+	memoryID               string
+	memoryMaxResponseBytes int
+}
+
+// SetMemoryService attaches the MemoryService and trusted target memory ID for /api/v1/mcp/memory.
+func (h *MCPServerHandler) SetMemoryService(memoryService *service.MemoryService, memoryID string) {
+	if h == nil {
+		return
+	}
+	h.memoryService = memoryService
+	h.memoryID = memoryID
+}
+
+type memoryServiceMCPConnector struct {
+	memoryService *service.MemoryService
+}
+
+func (c memoryServiceMCPConnector) SearchMemory(ctx context.Context, memoryID string, req *service.MemoryAgentSearchRequest) (*service.MemoryAgentSearchResponse, *service.MemoryAgentError) {
+	if c.memoryService == nil {
+		return nil, service.NewMemoryAgentError(service.MemoryAgentErrUnavailable, "memory service is not initialized", true)
+	}
+	return c.memoryService.SearchAgentMemory(ctx, memoryID, req)
+}
+
+func (c memoryServiceMCPConnector) GetMemory(ctx context.Context, memoryID, id string) (*service.MemoryAgentRecord, *service.MemoryAgentError) {
+	if c.memoryService == nil {
+		return nil, service.NewMemoryAgentError(service.MemoryAgentErrUnavailable, "memory service is not initialized", true)
+	}
+	return c.memoryService.GetAgentMemoryMessage(ctx, memoryID, id)
 }
 
 // NewMCPServerHandler shares the service callbacks between API and standalone transports.
@@ -108,6 +138,30 @@ func (h *MCPServerHandler) HandleMCP(c *gin.Context) {
 	request.URL.Path = "/mcp"
 	// Preserve the legacy REST contract: callers historically sent ordinary
 	// JSON without Streamable HTTP's dual Accept header.
+	if accept := request.Header.Get("Accept"); accept == "" || accept == "application/json" {
+		request.Header.Set("Accept", "application/json, text/event-stream")
+	}
+	hdl.ServeHTTP(c.Writer, request)
+}
+
+// HandleMemoryMCP is the Gin handler for POST /api/v1/mcp/memory. It mounts
+// only the Memory tool group and never queries Dataset or Chat services.
+func (h *MCPServerHandler) HandleMemoryMCP(c *gin.Context) {
+	hdl := mcp.NewMemoryHandler(func(ctx context.Context, _ string) (string, error) {
+		userID := permission.UserIDFromContext(ctx)
+		if userID == "" {
+			return "", permission.ErrUnauthenticated
+		}
+		return userID, nil
+	}, func() mcp.MemoryConnector {
+		return memoryServiceMCPConnector{memoryService: h.memoryService}
+	}, mcp.MemoryEntryOptions{
+		MemoryID:         h.memoryID,
+		MaxResponseBytes: h.memoryMaxResponseBytes,
+	}, mcp.Options{StreamableHTTP: true, JSONResponse: true})
+	defer hdl.Close()
+	request := c.Request.Clone(c.Request.Context())
+	request.URL.Path = "/mcp/memory"
 	if accept := request.Header.Get("Accept"); accept == "" || accept == "application/json" {
 		request.Header.Set("Accept", "application/json, text/event-stream")
 	}

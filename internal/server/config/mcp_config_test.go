@@ -12,7 +12,7 @@ import (
 
 func clearMCPEnv(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"ENABLED", "HOST", "PORT", "LAUNCH_MODE", "HOST_API_KEY", "TRANSPORT_SSE_ENABLED", "TRANSPORT_STREAMABLE_ENABLED", "JSON_RESPONSE"} {
+	for _, key := range []string{"ENABLED", "HOST", "PORT", "LAUNCH_MODE", "HOST_API_KEY", "MEMORY_ID", "TRANSPORT_SSE_ENABLED", "TRANSPORT_STREAMABLE_ENABLED", "JSON_RESPONSE"} {
 		name := "RAGFLOW_MCP_" + key
 		t.Setenv(name, "")
 		if err := os.Unsetenv(name); err != nil {
@@ -70,29 +70,31 @@ func TestMCPConfiguration(t *testing.T) {
   port: 9999
   launch_mode: host
   host_api_key: yaml-key
+  memory_id: yaml-memory
   transport_sse_enabled: false
   transport_streamable_enabled: true
   json_response: false
 `
 	got, err = parseMCPYAML(t, yaml)
-	want := MCPConfig{Enabled: true, Host: "yaml-host", Port: 9999, LaunchMode: "host", HostAPIKey: "yaml-key", StreamableHTTP: true}
+	want := MCPConfig{Enabled: true, Host: "yaml-host", Port: 9999, LaunchMode: "host", HostAPIKey: "yaml-key", MemoryID: "yaml-memory", StreamableHTTP: true}
 	if err != nil || got != want {
 		t.Fatalf("YAML: %+v, %v", got, err)
 	}
-	overrides := map[string]string{"ENABLED": "yes", "HOST": "env-host", "PORT": "10002", "LAUNCH_MODE": "self-host", "HOST_API_KEY": "env-key", "TRANSPORT_SSE_ENABLED": "ON", "TRANSPORT_STREAMABLE_ENABLED": "1", "JSON_RESPONSE": " True "}
+	overrides := map[string]string{"ENABLED": "yes", "HOST": "env-host", "PORT": "10002", "LAUNCH_MODE": "self-host", "HOST_API_KEY": "env-key", "MEMORY_ID": " env-memory ", "TRANSPORT_SSE_ENABLED": "ON", "TRANSPORT_STREAMABLE_ENABLED": "1", "JSON_RESPONSE": " True "}
 	for k, v := range overrides {
 		t.Setenv("RAGFLOW_MCP_"+k, v)
 	}
 	got, err = parseMCPYAML(t, yaml)
-	want = MCPConfig{Enabled: true, Host: "env-host", Port: 10002, LaunchMode: "self-host", HostAPIKey: "env-key", SSE: true, StreamableHTTP: true, JSONResponse: true}
+	want = MCPConfig{Enabled: true, Host: "env-host", Port: 10002, LaunchMode: "self-host", HostAPIKey: "env-key", MemoryID: "env-memory", SSE: true, StreamableHTTP: true, JSONResponse: true}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("environment precedence: %+v, %v", got, err)
 	}
 	t.Setenv("RAGFLOW_MCP_ENABLED", "")
 	t.Setenv("RAGFLOW_MCP_HOST", "")
 	t.Setenv("RAGFLOW_MCP_HOST_API_KEY", "")
+	t.Setenv("RAGFLOW_MCP_MEMORY_ID", "")
 	got, err = parseMCPYAML(t, yaml)
-	if err != nil || got.Enabled || got.Host != "" || got.HostAPIKey != "" {
+	if err != nil || got.Enabled || got.Host != "" || got.HostAPIKey != "" || got.MemoryID != "" {
 		t.Fatalf("empty overrides ignored: %+v, %v", got, err)
 	}
 }

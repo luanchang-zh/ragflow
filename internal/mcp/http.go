@@ -1,8 +1,11 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -52,16 +55,48 @@ func Credential(headers http.Header) string {
 // NewHandler authenticates every request and binds legacy SSE sessions to their
 // owner. Wire framing, initialization and dispatch remain SDK responsibilities.
 func NewHandler(resolve func(context.Context, string) (string, error), connector func() Connector, opts Options) *Handler {
+	return newTransportHandler(resolve, func(r *http.Request) *sdk.Server {
+		return newServer(r.Context(), connector())
+	}, opts, []string{"/mcp", "/mcp/"}, false)
+}
+
+// NewMemoryHandler constructs the dedicated MCP handler for the Memory tool group.
+// It shares authentication, transport protection, and SDK framing with NewHandler
+// without loading Dataset or Chat connectors.
+func NewMemoryHandler(resolve func(context.Context, string) (string, error), connector func() MemoryConnector, memOpts MemoryEntryOptions, opts Options) *Handler {
+	return newTransportHandler(resolve, func(r *http.Request) *sdk.Server {
+		return newMemoryServer(r.Context(), connector(), memOpts)
+	}, opts, []string{"/mcp/memory", "/mcp/memory/", "/mcp", "/mcp/"}, true)
+}
+
+func newTransportHandler(resolve func(context.Context, string) (string, error), buildServer func(*http.Request) *sdk.Server, opts Options, streamPaths []string, strictJSONRPC bool) *Handler {
 	lifetime, cancel := context.WithCancel(context.Background())
 	var mu sync.Mutex
 	sessions := make(map[string]sseSession)
-	streamable := sdk.NewStreamableHTTPHandler(func(r *http.Request) *sdk.Server {
-		return newServer(r.Context(), connector())
-	}, &sdk.StreamableHTTPOptions{Stateless: true, JSONResponse: opts.JSONResponse, MaxRequestBodyBytes: 1 << 20, PropagateRequestCancellation: true})
+	streamable := sdk.NewStreamableHTTPHandler(buildServer, &sdk.StreamableHTTPOptions{Stateless: true, JSONResponse: opts.JSONResponse, MaxRequestBodyBytes: 1 << 20, PropagateRequestCancellation: true})
 	mux := http.NewServeMux()
 	if opts.StreamableHTTP {
-		mux.Handle("/mcp", streamable)
-		mux.Handle("/mcp/", streamable)
+		wrappedStreamable := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.Body != nil {
+				if body, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1)); err == nil {
+					r.Body.Close()
+					r.Body = io.NopCloser(bytes.NewReader(body))
+					if strictJSONRPC && handleStrictMemoryJSONRPCPrecheck(w, body) {
+						return
+					}
+					var probe struct {
+						ID json.RawMessage `json:"id"`
+					}
+					if json.Unmarshal(body, &probe) == nil && len(bytes.TrimSpace(probe.ID)) > 0 {
+						r = r.WithContext(withRPCRequestID(r.Context(), bytes.TrimSpace(probe.ID)))
+					}
+				}
+			}
+			streamable.ServeHTTP(w, r)
+		})
+		for _, path := range streamPaths {
+			mux.Handle(path, wrappedStreamable)
+		}
 	}
 	if opts.SSE {
 		mux.HandleFunc("GET /sse", func(w http.ResponseWriter, r *http.Request) {
@@ -73,7 +108,7 @@ func NewHandler(resolve func(context.Context, string) (string, error), connector
 			// Hold the registry lock through Connect: it publishes the endpoint before
 			// returning, so a fast client's first POST must wait until it is ready.
 			mu.Lock()
-			session, err := newServer(r.Context(), connector()).Connect(r.Context(), transport, nil)
+			session, err := buildServer(r).Connect(r.Context(), transport, nil)
 			if err == nil {
 				sessions[id] = sseSession{owner, transport}
 			}

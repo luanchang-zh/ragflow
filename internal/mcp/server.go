@@ -6,8 +6,11 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -36,35 +39,101 @@ type RetrievalRequest struct {
 //go:embed tools.json
 var toolsJSON []byte
 
+type serverGroupConfig struct {
+	groups                 []ToolGroup
+	connector              Connector
+	memoryConnector        MemoryConnector
+	memoryOpts             MemoryEntryOptions
+	strictProtocolToolErrs bool
+}
+
 func textResult(text string) *sdk.CallToolResult {
 	return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: text}}}
 }
 
-func newServer(ctx context.Context, connector Connector) *sdk.Server {
-	server := sdk.NewServer(&sdk.Implementation{Name: "ragflow-mcp-server", Version: "1.0.0"}, &sdk.ServerOptions{
-		Capabilities:              &sdk.ServerCapabilities{Tools: &sdk.ToolCapabilities{}},
-		SupportedProtocolVersions: []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"},
-	})
+func loadCoreTools() []*sdk.Tool {
 	var tools []*sdk.Tool
 	if err := json.Unmarshal(toolsJSON, &tools); err != nil {
 		panic(err)
 	}
-	sdk.AddTool(server, tools[0], func(ctx context.Context, _ *sdk.CallToolRequest, input RetrievalRequest) (*sdk.CallToolResult, any, error) {
-		text, err := connector.Retrieval(ctx, input)
-		return textResult(text), nil, err
+	return tools
+}
+
+func newServer(ctx context.Context, connector Connector) *sdk.Server {
+	return newServerForGroups(ctx, serverGroupConfig{
+		groups:    []ToolGroup{ToolGroupDataset, ToolGroupChat},
+		connector: connector,
 	})
-	type pageInput struct {
-		Page     int `json:"page"`
-		PageSize int `json:"page_size"`
+}
+
+func newMemoryServer(ctx context.Context, connector MemoryConnector, opts MemoryEntryOptions) *sdk.Server {
+	return newServerForGroups(ctx, serverGroupConfig{
+		groups:                 []ToolGroup{ToolGroupMemory},
+		memoryConnector:        connector,
+		memoryOpts:             opts,
+		strictProtocolToolErrs: true,
+	})
+}
+
+func newServerForGroups(ctx context.Context, cfg serverGroupConfig) *sdk.Server {
+	server := sdk.NewServer(&sdk.Implementation{Name: "ragflow-mcp-server", Version: "1.0.0"}, &sdk.ServerOptions{
+		Capabilities:              &sdk.ServerCapabilities{Tools: &sdk.ToolCapabilities{}},
+		SupportedProtocolVersions: []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"},
+	})
+
+	type registeredTool struct {
+		tool  *sdk.Tool
+		group ToolGroup
 	}
-	sdk.AddTool(server, tools[1], func(ctx context.Context, _ *sdk.CallToolRequest, input pageInput) (*sdk.CallToolResult, any, error) {
-		text, err := connector.ListDatasets(ctx, input.Page, input.PageSize, "create_time", true)
-		return textResult(text), nil, err
-	})
-	sdk.AddTool(server, tools[2], func(ctx context.Context, _ *sdk.CallToolRequest, input pageInput) (*sdk.CallToolResult, any, error) {
-		text, err := connector.ListChats(ctx, input.Page, input.PageSize, "create_time", true)
-		return textResult(text), nil, err
-	})
+	var manifest []registeredTool
+	allowed := make(map[string]struct{})
+
+	hasDatasetGroup := slices.Contains(cfg.groups, ToolGroupDataset)
+	hasChatGroup := slices.Contains(cfg.groups, ToolGroupChat)
+	hasMemoryGroup := slices.Contains(cfg.groups, ToolGroupMemory)
+
+	if hasDatasetGroup || hasChatGroup {
+		coreTools := loadCoreTools()
+		type pageInput struct {
+			Page     int `json:"page"`
+			PageSize int `json:"page_size"`
+		}
+		if hasDatasetGroup {
+			sdk.AddTool(server, coreTools[0], func(ctx context.Context, _ *sdk.CallToolRequest, input RetrievalRequest) (*sdk.CallToolResult, any, error) {
+				text, err := cfg.connector.Retrieval(ctx, input)
+				return textResult(text), nil, err
+			})
+			sdk.AddTool(server, coreTools[1], func(ctx context.Context, _ *sdk.CallToolRequest, input pageInput) (*sdk.CallToolResult, any, error) {
+				text, err := cfg.connector.ListDatasets(ctx, input.Page, input.PageSize, "create_time", true)
+				return textResult(text), nil, err
+			})
+			manifest = append(manifest,
+				registeredTool{tool: coreTools[0], group: ToolGroupDataset},
+				registeredTool{tool: coreTools[1], group: ToolGroupDataset},
+			)
+			allowed[coreTools[0].Name] = struct{}{}
+			allowed[coreTools[1].Name] = struct{}{}
+		}
+		if hasChatGroup {
+			sdk.AddTool(server, coreTools[2], func(ctx context.Context, _ *sdk.CallToolRequest, input pageInput) (*sdk.CallToolResult, any, error) {
+				text, err := cfg.connector.ListChats(ctx, input.Page, input.PageSize, "create_time", true)
+				return textResult(text), nil, err
+			})
+			manifest = append(manifest, registeredTool{tool: coreTools[2], group: ToolGroupChat})
+			allowed[coreTools[2].Name] = struct{}{}
+		}
+	}
+
+	if hasMemoryGroup {
+		memoryTools, memoryAllowed := registerMemoryToolGroup(server, cfg.memoryConnector, cfg.memoryOpts)
+		for _, tool := range memoryTools {
+			manifest = append(manifest, registeredTool{tool: tool, group: ToolGroupMemory})
+		}
+		for name := range memoryAllowed {
+			allowed[name] = struct{}{}
+		}
+	}
+
 	requestContext := ctx
 	server.AddReceivingMiddleware(func(next sdk.MethodHandler) sdk.MethodHandler {
 		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
@@ -73,37 +142,59 @@ func newServer(ctx context.Context, connector Connector) *sdk.Server {
 			stop := context.AfterFunc(requestContext, cancel)
 			defer stop()
 			if method == "tools/list" {
-				datasets, err := connector.ListDatasets(ctx, 1, -1, "create_time", true)
-				if err != nil {
-					return nil, err
-				}
-				chats, err := connector.ListChats(ctx, 1, 30, "create_time", true)
-				if err != nil {
-					return nil, err
-				}
-				// Descriptions are built for this request, never stored on a shared server.
-				// They include this caller's datasets and chats, so the result is not shareable.
-				result := &sdk.ListToolsResult{Tools: make([]*sdk.Tool, len(tools))}
-				result.CacheScope = "private"
-				for i, tool := range tools {
-					copy := *tool
-					if i == 2 {
-						copy.Description += chats
-					} else {
-						copy.Description += datasets
+				var datasets, chats string
+				var err error
+				if hasDatasetGroup {
+					datasets, err = cfg.connector.ListDatasets(ctx, 1, -1, "create_time", true)
+					if err != nil {
+						return nil, err
 					}
-					result.Tools[i] = &copy
+				}
+				if hasChatGroup {
+					chats, err = cfg.connector.ListChats(ctx, 1, 30, "create_time", true)
+					if err != nil {
+						return nil, err
+					}
+				}
+				result := &sdk.ListToolsResult{Tools: make([]*sdk.Tool, len(manifest))}
+				if hasDatasetGroup || hasChatGroup {
+					// Descriptions include this caller's datasets and chats, so the result is not shareable.
+					result.CacheScope = "private"
+				}
+				for i, entry := range manifest {
+					copied := *entry.tool
+					switch entry.group {
+					case ToolGroupDataset:
+						copied.Description += datasets
+					case ToolGroupChat:
+						copied.Description += chats
+					}
+					result.Tools[i] = &copied
 				}
 				return result, nil
 			}
 			if method == "tools/call" {
-				call := req.(*sdk.CallToolRequest)
-				switch call.Params.Name {
-				case "ragflow_retrieval", "ragflow_list_datasets", "ragflow_list_chats":
-				default:
+				call, ok := req.(*sdk.CallToolRequest)
+				if !ok || call == nil || call.Params == nil || strings.TrimSpace(call.Params.Name) == "" {
+					if cfg.strictProtocolToolErrs {
+						return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "tool name is required"}
+					}
+					result := textResult("Tool not found: ")
+					result.IsError = true
+					return result, nil
+				}
+				if _, ok := allowed[call.Params.Name]; !ok {
+					if cfg.strictProtocolToolErrs {
+						return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: fmt.Sprintf("unknown tool: %s", call.Params.Name)}
+					}
 					result := textResult(fmt.Sprintf("Tool not found: %s", call.Params.Name))
 					result.IsError = true
 					return result, nil
+				}
+				if cfg.strictProtocolToolErrs {
+					if err := validateCallToolArgumentsStructure(call.Params.Arguments); err != nil {
+						return nil, err
+					}
 				}
 			}
 			return next(ctx, method, req)

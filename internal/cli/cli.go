@@ -652,6 +652,9 @@ Commands:
     install-skill <space> <path|url> [options]  Install a skill from local path or remote URL
     uninstall-skill <space> <skill-name>         Remove an installed skill
     search skills -q <query> [--space space1]   Search skills in a space
+  Memory commands (trusted config only, never reads ./rf.yml implicitly):
+    memory search [query] [--scope facts|raw] [--limit N] [--preview-chars N] [--output json|plain] [--config PATH]
+    memory get <id> [--output json|plain] [--config PATH]
   If no command is provided, CLI runs in interactive mode.`)
 }
 

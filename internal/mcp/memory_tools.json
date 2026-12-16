@@ -1,0 +1,522 @@
+[
+  {
+    "name": "memory_search",
+    "description": "Search facts and observations by default; omit query to browse recent records. Set scope=raw to browse recent raw records (omit query) or run tokenized keyword search over raw records (non-empty query). Use memory_get to read full records by ID.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "string",
+          "enum": [
+            "facts",
+            "raw"
+          ],
+          "default": "facts"
+        },
+        "query": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 10
+        },
+        "preview_chars": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 500
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "$defs": {
+        "Success": {
+          "type": "object",
+          "properties": {
+            "results": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      "content": {
+                        "type": "string"
+                      },
+                      "valid_at": {
+                        "type": "string",
+                        "format": "date-time"
+                      },
+                      "invalid_at": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "type": {
+                        "type": "string",
+                        "const": "fact"
+                      },
+                      "truncated": {
+                        "type": "boolean"
+                      },
+                      "source_ids": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "content",
+                      "valid_at",
+                      "invalid_at",
+                      "type",
+                      "truncated",
+                      "source_ids"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      "content": {
+                        "type": "string"
+                      },
+                      "valid_at": {
+                        "type": "string",
+                        "format": "date-time"
+                      },
+                      "invalid_at": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "type": {
+                        "type": "string",
+                        "const": "observation"
+                      },
+                      "truncated": {
+                        "type": "boolean"
+                      },
+                      "sources": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "fact_id": {
+                              "type": "string",
+                              "pattern": "\\S"
+                            },
+                            "raw_id": {
+                              "type": "string",
+                              "pattern": "\\S"
+                            },
+                            "invalid_at": {
+                              "anyOf": [
+                                {
+                                  "type": "string",
+                                  "format": "date-time"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "fact_id",
+                            "raw_id",
+                            "invalid_at"
+                          ],
+                          "additionalProperties": false
+                        }
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "content",
+                      "valid_at",
+                      "invalid_at",
+                      "type",
+                      "truncated",
+                      "sources"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      "content": {
+                        "type": "string"
+                      },
+                      "valid_at": {
+                        "type": "string",
+                        "format": "date-time"
+                      },
+                      "invalid_at": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "type": {
+                        "type": "string",
+                        "const": "raw"
+                      },
+                      "truncated": {
+                        "type": "boolean"
+                      },
+                      "origin": {
+                        "type": "string",
+                        "enum": [
+                          "hook",
+                          "agent",
+                          "unknown"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "content",
+                      "valid_at",
+                      "invalid_at",
+                      "type",
+                      "truncated",
+                      "origin"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          },
+          "required": [
+            "results"
+          ],
+          "additionalProperties": false
+        },
+        "Error": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "\\S"
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "retryable": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "retryable"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Success"
+        },
+        {
+          "$ref": "#/$defs/Error"
+        }
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "memory_get",
+    "description": "Read a single complete Raw, Fact, or Observation record by ID from the bound memory. Accepts record IDs returned by memory_search or raw_id references.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "$defs": {
+        "Success": {
+          "type": "object",
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "content": {
+                  "type": "string"
+                },
+                "valid_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "invalid_at": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "type": "string",
+                  "const": "fact"
+                },
+                "source_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "\\S"
+                  }
+                }
+              },
+              "required": [
+                "id",
+                "content",
+                "valid_at",
+                "invalid_at",
+                "type",
+                "source_ids"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "content": {
+                  "type": "string"
+                },
+                "valid_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "invalid_at": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "type": "string",
+                  "const": "observation"
+                },
+                "sources": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "fact_id": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      "raw_id": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      "invalid_at": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "fact_id",
+                      "raw_id",
+                      "invalid_at"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "id",
+                "content",
+                "valid_at",
+                "invalid_at",
+                "type",
+                "sources"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "content": {
+                  "type": "string"
+                },
+                "valid_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "invalid_at": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "type": "string",
+                  "const": "raw"
+                },
+                "origin": {
+                  "type": "string",
+                  "enum": [
+                    "hook",
+                    "agent",
+                    "unknown"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "content",
+                "valid_at",
+                "invalid_at",
+                "type",
+                "origin"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "Error": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "\\S"
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "retryable": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "retryable"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Success"
+        },
+        {
+          "$ref": "#/$defs/Error"
+        }
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  }
+]

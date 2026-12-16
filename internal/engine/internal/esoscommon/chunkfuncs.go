@@ -526,6 +526,9 @@ func MemoryMessageExtraProperties() map[string]interface{} {
 		"fact_type_kwd": map[string]interface{}{
 			"type": "keyword",
 		},
+		"origin_kwd": map[string]interface{}{
+			"type": "keyword",
+		},
 		"consolidated_at": dateField(),
 		// consolidation_failed_at marks a row the pass could not merge, so a
 		// retry skips it and an operator can find it. One column carries the mark
@@ -743,6 +746,8 @@ func MapMemoryMessageESField(field string, useTokenizedContent bool) string {
 		name = "message_type_kwd"
 	case "fact_type":
 		name = "fact_type_kwd"
+	case "origin":
+		name = "origin_kwd"
 	case "status":
 		name = "status_int"
 	case "content":
@@ -798,6 +803,8 @@ func MapMemoryMessageToESDoc(message map[string]interface{}) map[string]interfac
 			doc["message_type_kwd"] = v
 		case "fact_type":
 			doc["fact_type_kwd"] = v
+		case "origin":
+			doc["origin_kwd"] = v
 		case "status":
 			doc["status_int"] = MemoryMessageStatusInt(v)
 		case "content":
@@ -897,6 +904,10 @@ func NormalizeMemoryMessageChunks(chunks []map[string]interface{}) {
 		if val, ok := chunk["fact_type_kwd"]; ok {
 			chunk["fact_type"] = val
 			delete(chunk, "fact_type_kwd")
+		}
+		if val, ok := chunk["origin_kwd"]; ok {
+			chunk["origin"] = val
+			delete(chunk, "origin_kwd")
 		}
 		if val, ok := chunk["status_int"]; ok {
 			chunk["status"] = MemoryMessageStatusBool(val)

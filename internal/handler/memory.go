@@ -43,7 +43,8 @@ const invalidRawAgentChars = "raw_agent_chars must be a non-negative integer"
 // Responsible for processing all Memory-related HTTP requests
 // Each method corresponds to an API endpoint, implementing the same logic as Python memory_api.py
 type MemoryHandler struct {
-	memoryService *service.MemoryService // Reference to Memory business service layer
+	memoryService         *service.MemoryService // Reference to Memory business service layer
+	agentMaxResponseBytes int                    // Optional response byte cap override (defaults to 16 MiB)
 }
 
 // NewMemoryHandler creates a new MemoryHandler instance
@@ -824,6 +825,10 @@ func (h *MemoryHandler) UpdateMessage(c *gin.Context) {
 //
 
 func (h *MemoryHandler) GetMessageContent(c *gin.Context) {
+	if view, hasView := c.GetQuery("view"); hasView {
+		h.getAgentMessageContent(c, view)
+		return
+	}
 
 	memoryID, messageID, err := parseMemoryMessagePath(c.Param("memory_message"))
 	if err != nil {
