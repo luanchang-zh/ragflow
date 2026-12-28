@@ -573,3 +573,32 @@ func TestRecallIdentityAndExternalResults(t *testing.T) {
 		t.Fatalf("external MCP: %+v", items)
 	}
 }
+
+func TestSelfMemoryRecallRecognizesPageToolsAndCLI(t *testing.T) {
+	for _, item := range []ExecutionItem{
+		{Type: "mcp", Tool: "memory_search_pages", Status: "completed"},
+		{Type: "mcp", Tool: "mcp__ragflow__memory_read_page", Status: "completed"},
+		{Type: "mcp", Tool: "memory_write_page", Status: "completed"},
+		{Type: "mcp", Tool: "memory_patch_page", Status: "denied"},
+		{Type: "tool", Tool: "ragflow-desktop-cli", Command: "ragflow-desktop-cli memory search-pages annual plan"},
+		{Type: "tool", Tool: "ragflow-cli", Command: "ragflow-cli memory read-page topics/annual-plan.md"},
+		{Type: "tool", Tool: "ragflow-cli", Command: "ragflow-cli memory write-page topics/new.md"},
+		{Type: "tool", Tool: "ragflow-cli", Command: "ragflow-cli memory patch-page topics/new.md"},
+	} {
+		if !IsSelfMemoryRecall(item) {
+			t.Fatalf("page self-recall not recognized: %+v", item)
+		}
+		if IncludeExecutionInFacts(item) {
+			t.Fatalf("page self-recall leaked into Facts evidence: %+v", item)
+		}
+		redacted := RedactExecutionItem(item)
+		if redacted.Output != "" || redacted.Summary != "" || redacted.Error != "" {
+			t.Fatalf("page self-recall output not cleared: %+v", redacted)
+		}
+	}
+	for _, cmd := range []string{"ragflow-cli memory list-pages", "other-tool memory search-pages x"} {
+		if isOwnMemoryCommand(cmd) {
+			t.Fatalf("unrelated command misclassified as self-recall: %s", cmd)
+		}
+	}
+}

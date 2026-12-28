@@ -122,7 +122,7 @@ Batch: {batch_index}/{batch_total}
   "topics": {topics}
 }
 
-Return a JSON compilation plan with one or more page entries:
+Return a JSON compilation plan with {page_count_rule} page entries:
 {
   "pages": [
     {
@@ -136,16 +136,7 @@ Return a JSON compilation plan with one or more page entries:
 
 Rules:
 - Return at most {max_pages} page entries for this batch.
-- Entity/concept identity is one-to-one with pages: every extracted entity and
-  concept must be represented by exactly one canonical page and may appear in
-  only that page's entity_names. Never split one identity across multiple
-  pages, page types, thematic sections, aliases, language transliterations, or
-  alternate slug spellings. Put all supported sections for that identity on
-  its single canonical page.
-- A page may represent several closely related low-signal entities/concepts,
-  but list every represented identity in entity_names and do not repeat any of
-  them on another page. Merge minor or weakly-supported facts into such a page
-  instead of emitting tiny standalone pages.
+{identity_rules}
 - Page identity and topic assignment are the only planning decisions. Slugs,
   actions, priorities, related-page links, summaries, and sections are filled
   by the compiler or the later writing stage.
@@ -161,8 +152,30 @@ Rules:
   topic.
 - A topic path segment must not contain "/"; "/" is reserved for hierarchy.
 - entity_names must name the entities and concepts that justify the page.
-- Keep the page in the source language.
+- {language_rule}
+{zero_output_rule}
 - Return ONLY the JSON object.`
+
+const wikiPlanDefaultIdentityRules = `- Entity/concept identity is one-to-one with pages: every extracted entity and
+  concept must be represented by exactly one canonical page and may appear in
+  only that page's entity_names. Never split one identity across multiple
+  pages, page types, thematic sections, aliases, language transliterations, or
+  alternate slug spellings. Put all supported sections for that identity on
+  its single canonical page.
+- A page may represent several closely related low-signal entities/concepts,
+  but list every represented identity in entity_names and do not repeat any of
+  them on another page. Merge minor or weakly-supported facts into such a page
+  instead of emitting tiny standalone pages.`
+
+const wikiPlanMemoryIdentityRules = `- Create pages only for durable knowledge worth reading again. A page may combine
+  closely related extracted entities or concepts when the source evidence
+  supports it. List every identity represented by a page in entity_names.
+- Do not force greetings, thanks, acknowledgements, repeated process chatter,
+  weakly-supported or temporary items into a page. Never invent a page just
+  because an entity or concept was extracted.`
+
+const wikiPlanMemoryZeroOutputRule = `- Zero-output rule: if no durable knowledge deserves a page, return {"pages": []}
+  instead of a placeholder page.`
 
 const wikiPlanReconcileSystem = `You are a wiki page reconciliation engine. Compare a planned wiki page with existing wiki pages and decide whether the planned page should UPDATE one of them or CREATE a new page. Return only valid JSON.`
 
@@ -202,7 +215,7 @@ const wikiRefineWriterExample = `Each page must be a proper encyclopedic article
 
 const wikiRefineWriterSystemTemplate = `You are an enterprise knowledge compilation writer. Your job is to write a single, high-quality wiki page by reading the SOURCE TEXT and using the evidence checklist as guidance for what to cover.
 
-Write in the same language as the source text. Do not translate content.
+{language_rule}
 
 # Page structure
 {template_example}
@@ -322,7 +335,7 @@ func buildWikiMapPrompt(docID string, batch []common.Chunk, parserConfig any, la
 	return user, ids
 }
 
-func buildWikiRefineWriterSystem(example, instruction string) string {
+func buildWikiRefineWriterSystem(example, instruction string, languageRule ...string) string {
 	body := strings.TrimSpace(example)
 	if body == "" {
 		body = wikiRefineWriterExample
@@ -331,9 +344,14 @@ func buildWikiRefineWriterSystem(example, instruction string) string {
 	if extra != "" {
 		extra = "# Additional instructions\n" + extra
 	}
+	rule := "Write in the same language as the source text. Do not translate content."
+	if len(languageRule) > 0 && strings.TrimSpace(languageRule[0]) != "" {
+		rule = strings.TrimSpace(languageRule[0])
+	}
 	return renderWikiTemplate(wikiRefineWriterSystemTemplate, map[string]string{
 		"template_example":     body,
 		"template_instruction": extra,
+		"language_rule":        rule,
 	})
 }
 

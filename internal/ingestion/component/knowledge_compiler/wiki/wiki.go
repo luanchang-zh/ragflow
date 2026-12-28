@@ -81,6 +81,14 @@ type wikiPipeline struct {
 	mapChanged           bool
 	affectedTerms        map[string]struct{}
 	pendingActiveState   *common.WikiMapActiveState
+	// allowEmptyPlan is set by the Memory Wiki template. It lets the planner
+	// return zero pages for sessions with no durable knowledge and suppresses
+	// the dataset-oriented fallback page. Ordinary Dataset compiles leave it
+	// false and keep their existing behavior.
+	allowEmptyPlan bool
+	// writerLanguageRule overrides the default "same language as source"
+	// instruction when a template supplies an explicit session language.
+	writerLanguageRule string
 }
 
 type wikiExtract struct {
@@ -226,6 +234,14 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	if incremental, ok := inputs.VariantSpecific["wiki_incremental"].(bool); ok {
 		p.incremental = incremental
 	}
+	templateConfig := param.TemplateConfig
+	if len(templateConfig) == 0 {
+		if parserConfig, ok := inputs.VariantSpecific["parser_config"].(map[string]any); ok {
+			templateConfig = parserConfig
+		}
+	}
+	p.allowEmptyPlan = wikiTemplateConfigBool(templateConfig, "allow_zero_pages")
+	p.writerLanguageRule = wikiTemplateConfigString(templateConfig, "writer_language_rule")
 	if err := p.run(); err != nil {
 		appcommon.Error("wiki: Run pipeline failed", err,
 			zap.String("dataset_id", deps.DatasetID),
@@ -698,6 +714,9 @@ func (p *wikiPipeline) mapBatch(batch []common.Chunk) (wikiExtract, error) {
 }
 
 func (p *wikiPipeline) runPlan() (wikiPlan, error) {
+	if p.allowEmptyPlan && wikiExtractIsEmpty(p.reduced) {
+		return wikiPlan{}, nil
+	}
 	if p.wikiMode() == "entity" {
 		return p.runEntityPlan()
 	}
@@ -717,7 +736,7 @@ func (p *wikiPipeline) runEntityPlan() (wikiPlan, error) {
 
 	plan := wikiPlan{Pages: buildWikiEntityPlanPages(p.reduced)}
 	plan.Pages = assembleWikiPlanRelatedPages(plan.Pages, p.reduced.Relations)
-	plan.Pages = normalizeWikiPlanPages(plan.Pages, p.reduced)
+	plan.Pages = normalizeWikiPlanPages(plan.Pages, p.reduced, p.allowEmptyPlan)
 	plan.Pages = normalizeWikiPlanPageLinks(plan.Pages)
 	reconciled, err := p.reconcilePlan(plan)
 	if err != nil {
@@ -816,7 +835,11 @@ func (p *wikiPipeline) wikiRefineSystemPrompt() string {
 			instruction = common.Localize(v, p.param.Language)
 		}
 	}
-	return buildWikiRefineWriterSystem(example, instruction)
+	rule := p.writerLanguageRule
+	if rule == "" {
+		rule = wikiTemplateConfigString(p.param.TemplateConfig, "writer_language_rule")
+	}
+	return buildWikiRefineWriterSystem(example, instruction, rule)
 }
 
 // wikiRefineAvailableSlugLines selects the cross-link candidates shown in one
@@ -878,7 +901,7 @@ func wikiRefineAvailableSlugLines(planItem wikiPlanPage, allPages []wikiPlanPage
 }
 
 func (p *wikiPipeline) runRefine() ([]wikiPageResult, error) {
-	allPages := normalizeWikiPlanPages(p.plan.Pages, p.reduced)
+	allPages := normalizeWikiPlanPages(p.plan.Pages, p.reduced, p.allowEmptyPlan)
 	if len(allPages) == 0 {
 		return nil, nil
 	}
@@ -1109,6 +1132,18 @@ func (p *wikiPipeline) runPlanBatch(batch wikiExtract, batchIndex, batchTotal, q
 	if p.wikiMode() == "topic" {
 		planningModeRules = "Topic mode: closely related extracted entities or concepts may be combined into one page when the source evidence supports it. Include every combined identity in entity_names."
 	}
+	pageCountRule := "one or more"
+	identityRules := wikiPlanDefaultIdentityRules
+	languageRule := "Keep the page in the source language."
+	zeroOutputRule := ""
+	if p.allowEmptyPlan {
+		pageCountRule = "zero or more"
+		identityRules = wikiPlanMemoryIdentityRules
+		if p.writerLanguageRule != "" {
+			languageRule = p.writerLanguageRule
+		}
+		zeroOutputRule = wikiPlanMemoryZeroOutputRule
+	}
 	user := renderWikiTemplate(wikiPlanBatchUserTemplate, map[string]string{
 		"doc_id":              p.docID,
 		"batch_index":         fmt.Sprintf("%d", batchIndex),
@@ -1120,6 +1155,10 @@ func (p *wikiPipeline) runPlanBatch(batch wikiExtract, batchIndex, batchTotal, q
 		"relations":           utility.MustJSON(batch.Relations),
 		"topics":              utility.MustJSON(batch.Topics),
 		"planning_mode_rules": planningModeRules,
+		"page_count_rule":     pageCountRule,
+		"identity_rules":      identityRules,
+		"language_rule":       languageRule,
+		"zero_output_rule":    zeroOutputRule,
 	})
 	raw, err := common.GenJSON(p.ctx, p.deps.Chat, common.ChatRequest{
 		LLMID:        p.llmID,
@@ -1175,7 +1214,7 @@ func (p *wikiPipeline) mergePlanCandidates(plans []wikiPlan, reduced wikiExtract
 			}
 		}
 	}
-	merged = normalizeWikiPlan(merged, p.docID, reduced)
+	merged = normalizeWikiPlan(merged, p.docID, reduced, p.allowEmptyPlan)
 	merged.Pages = assembleWikiPlanRelatedPages(merged.Pages, reduced.Relations)
 	merged.Pages = normalizeWikiPlanPageLinks(merged.Pages)
 	return merged
@@ -1305,7 +1344,7 @@ func (p *wikiPipeline) reconcilePlan(plan wikiPlan) (wikiPlan, error) {
 	if err := p.runBatches(jobs); err != nil {
 		return wikiPlan{}, err
 	}
-	plan.Pages = normalizeWikiPlanPages(plan.Pages, p.reduced)
+	plan.Pages = normalizeWikiPlanPages(plan.Pages, p.reduced, p.allowEmptyPlan)
 	return plan, nil
 }
 
@@ -1782,8 +1821,8 @@ func parseWikiPlan(raw map[string]any, docID string, reduced wikiExtract) wikiPl
 	return plan
 }
 
-func normalizeWikiPlan(plan wikiPlan, docID string, reduced wikiExtract) wikiPlan {
-	plan.Pages = normalizeWikiPlanPages(plan.Pages, reduced)
+func normalizeWikiPlan(plan wikiPlan, docID string, reduced wikiExtract, allowEmpty ...bool) wikiPlan {
+	plan.Pages = normalizeWikiPlanPages(plan.Pages, reduced, allowEmpty...)
 	if plan.Title == "" {
 		plan.Title = firstPlanTitle(plan.Pages, reduced, docID)
 	}
@@ -1799,7 +1838,8 @@ func normalizeWikiPlan(plan wikiPlan, docID string, reduced wikiExtract) wikiPla
 	return plan
 }
 
-func normalizeWikiPlanPages(pages []wikiPlanPage, reduced wikiExtract) []wikiPlanPage {
+func normalizeWikiPlanPages(pages []wikiPlanPage, reduced wikiExtract, allowEmpty ...bool) []wikiPlanPage {
+	emptyAllowed := len(allowEmpty) > 0 && allowEmpty[0]
 	// existing maps a plan slug to its index in out (exact-slug dedup); byTitle
 	// additionally collapses non-canonical pages that share the same page_type +
 	// normalized title. Single-entity pages use their canonical slug instead so
@@ -1837,7 +1877,7 @@ func normalizeWikiPlanPages(pages []wikiPlanPage, reduced wikiExtract) []wikiPla
 		out = append(out, page)
 	}
 	fallback := buildWikiFallbackPages(reduced)
-	if len(out) == 0 {
+	if len(out) == 0 && !emptyAllowed {
 		for _, page := range fallback {
 			if page.Slug == "" {
 				continue
@@ -1866,6 +1906,27 @@ func normalizeWikiPlanPages(pages []wikiPlanPage, reduced wikiExtract) []wikiPla
 		}
 	}
 	return out
+}
+
+func wikiExtractIsEmpty(extract wikiExtract) bool {
+	return len(extract.Entities) == 0 && len(extract.Concepts) == 0 &&
+		len(extract.Claims) == 0 && len(extract.Relations) == 0 && len(extract.Topics) == 0
+}
+
+func wikiTemplateConfigString(cfg map[string]any, key string) string {
+	if cfg == nil {
+		return ""
+	}
+	value, _ := cfg[key].(string)
+	return strings.TrimSpace(value)
+}
+
+func wikiTemplateConfigBool(cfg map[string]any, key string) bool {
+	if cfg == nil {
+		return false
+	}
+	value, _ := cfg[key].(bool)
+	return value
 }
 
 func normalizeWikiPlanPageLinks(pages []wikiPlanPage) []wikiPlanPage {

@@ -280,8 +280,10 @@ func (p *wikiPipeline) runTopicPlan() (wikiPlan, error) {
 	}
 	merged := p.mergePlanCandidates(plans, p.reduced)
 	var backfilled int
-	merged.Pages, backfilled = ensureWikiPlanCoversIdentities(merged.Pages, p.reduced)
-	merged.Pages = normalizeWikiPlanPages(merged.Pages, p.reduced)
+	if !(p.allowEmptyPlan && len(merged.Pages) == 0) {
+		merged.Pages, backfilled = ensureWikiPlanCoversIdentities(merged.Pages, p.reduced)
+		merged.Pages = normalizeWikiPlanPages(merged.Pages, p.reduced, p.allowEmptyPlan)
+	}
 	var folded int
 	merged.Pages, folded = foldPlanPagesByCap(merged.Pages, p.planBudget.Max, p.reduced)
 	p.planCapacityExcluded += folded

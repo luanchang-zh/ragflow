@@ -240,7 +240,18 @@ func IsSelfMemoryRecall(item ExecutionItem) bool {
 
 func isOwnMemoryToolName(name string) bool {
 	name = strings.ToLower(strings.TrimSpace(name))
-	return IsDesktopMemoryTool(strings.TrimPrefix(name, "mcp__ragflow__"))
+	name = strings.TrimPrefix(name, "mcp__ragflow__")
+	if IsDesktopMemoryTool(name) {
+		return true
+	}
+	// Page read/search/write tools are planned for the same Memory MCP surface.
+	// Their results are self-recall echoes too: a page write receipt or an old
+	// page read must not become new independent evidence.
+	switch name {
+	case "memory_search_pages", "memory_read_page", "memory_write_page", "memory_patch_page":
+		return true
+	}
+	return false
 }
 
 // Keep quoted arguments together so searches for CLI examples are not calls.
@@ -276,7 +287,8 @@ func isOwnMemoryCommand(text string) bool {
 			position++
 		case 2:
 			switch word {
-			case "search-facts", "search-messages", "read-record":
+			case "search-facts", "search-messages", "read-record",
+				"search-pages", "read-page", "write-page", "patch-page":
 				return true
 			}
 			position = -1

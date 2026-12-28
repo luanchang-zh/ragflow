@@ -27,6 +27,12 @@
 //	                and the entities the statement names. This is the
 //	                hindsight-style fact graph.
 //
+// memory_wiki is intentionally NOT listed in MemoryCompileKinds. Phase 1 uses
+// an explicit internal single-session compile (CompileMemorySessionWiki) that
+// calls the native wiki pipeline directly and never creates Facts tasks. Keeping
+// it out of the registered memory types preserves raw-only, facts-only and
+// omitted-memory_type behavior for existing callers.
+//
 // The conversation reaches structure.Run as a list of chunks — one per window —
 // so the compiler's own batching, evidence gating, LLM-judged merge of duplicate
 // rows, entity aliasing and relation rewriting apply across the whole
@@ -55,7 +61,8 @@ import (
 
 // MemoryCompileKinds lists the built-in pipelines the memory feature runs, in
 // canonical order. "raw" is not here: it stores the conversation and needs no
-// compile.
+// compile. memory_wiki is also not here: it is compiled only through the
+// explicit internal session entry so omitting memory_type cannot enable Wiki.
 var MemoryCompileKinds = []string{"memory_facts"}
 
 // resolveMemoryCompileKinds maps configured memory types to compile kinds.
@@ -85,11 +92,18 @@ func resolveMemoryCompileKinds(memoryTypes []string) []string {
 }
 
 // builtinMemoryTemplate returns the built-in compilation template for a memory
-// kind.
+// kind. The template id is matched first (memory_wiki.yaml has id memory_wiki
+// but native kind wiki); the kind fallback keeps existing memory_facts callers
+// working.
 func builtinMemoryTemplate(kind string) (*BuiltinTemplate, error) {
 	templates, err := memoryTemplates()
 	if err != nil {
 		return nil, err
+	}
+	for _, template := range templates {
+		if template != nil && strings.EqualFold(template.ID, kind) {
+			return template, nil
+		}
 	}
 	for _, template := range templates {
 		if template != nil && strings.EqualFold(template.Kind, kind) {
@@ -210,6 +224,9 @@ func (s *MemoryMessageService) compileMemoryKind(ctx context.Context, mem *Creat
 	template, err := builtinMemoryTemplate(kind)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errPermanentMemoryTask, err)
+	}
+	if strings.EqualFold(kind, memoryWikiTemplateID) || strings.EqualFold(template.Kind, "wiki") {
+		return nil, fmt.Errorf("%w: %s uses the explicit Memory session Wiki compiler, not the Facts task path", errPermanentMemoryTask, kind)
 	}
 	templateConfig := withObservationTime(map[string]any(template.Config), clock)
 	kccommon.GetMap(templateConfig, "options")["temperature"] = mem.Temperature
