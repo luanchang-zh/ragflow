@@ -156,7 +156,7 @@ func (s *MemoryService) searchRawMemoryRecords(ctx context.Context, memory *enti
 		search.TrackScores = true
 		search.MatchExprs = []interface{}{buildMemoryRawMatchTextExpr(tokens, query, fetch)}
 	}
-	result, err := s.searchVisibleMemoryPage(ctx, memory.ID, search, memoryValidityFilter{}, 0, search.Limit)
+	result, err := s.docEngine.Search(ctx, search)
 	if err != nil {
 		return nil, memorypkg.NewError(memorypkg.ErrUnavailable, "Failed to search raw memory records.", true)
 	}
@@ -175,10 +175,7 @@ func (s *MemoryService) searchRawMemoryRecords(ctx context.Context, memory *enti
 	}
 	candidates := make([]candidate, 0, len(result.Chunks))
 	for _, chunk := range result.Chunks {
-		if chunk == nil || !memoryRecordVisible(chunk) {
-			continue
-		}
-		if strings.ToLower(strings.TrimSpace(memoryStringParam(chunk["message_type"]))) != "raw" {
+		if !visibleRawDocument(chunk) {
 			continue
 		}
 		if mid := strings.TrimSpace(memoryStringParam(chunk["memory_id"])); mid != "" && mid != memory.ID {
@@ -321,8 +318,8 @@ func (s *MemoryService) searchFactMemoryRecords(ctx context.Context, memory *ent
 	return &memorypkg.SearchResponse{Results: items}, nil
 }
 
-// GetMemoryRecord backs the MCP read tool. Source visibility is checked against
-// the current ledger, not a cached projection.
+// GetMemoryRecord backs the MCP read tool. Visibility comes from the stored
+// document's normal status/forget_at fields.
 func (s *MemoryService) GetMemoryRecord(ctx context.Context, memoryID, rawMessageID string) (*memorypkg.Record, *memorypkg.Error) {
 	memoryID = strings.TrimSpace(memoryID)
 	if memoryID == "" {
@@ -338,11 +335,6 @@ func (s *MemoryService) GetMemoryRecord(ctx context.Context, memoryID, rawMessag
 	}
 	if s.docEngine == nil {
 		return nil, memorypkg.NewError(memorypkg.ErrUnavailable, "message store is not initialized", true)
-	}
-	if readable, err := s.rawSourceReadable(ctx, memory.ID, messageID); err != nil {
-		return nil, memorypkg.NewError(memorypkg.ErrUnavailable, "Failed to check source visibility.", true)
-	} else if !readable {
-		return nil, memorypkg.NotFound()
 	}
 	docID := fmt.Sprintf("%s_%d", memory.ID, messageID)
 	res, err := s.docEngine.GetChunk(ctx, MemoryIndexName(memory.TenantID), docID, []string{memory.ID})
@@ -434,13 +426,9 @@ func (s *MemoryService) resolveMemoryObservationSources(ctx context.Context, mem
 			}
 		}
 	}
-	ids := make([]int64, 0, len(refs))
-	for id := range refs {
-		ids = append(ids, id)
-	}
-	hidden, err := s.hiddenRawSources(ctx, memory.ID, ids)
 	for id, links := range refs {
-		if err != nil || hidden[id] {
+		row, ok := s.fetchMemoryRowByMessageID(ctx, memory, id)
+		if !ok || !visibleRawDocument(row) {
 			for _, link := range links {
 				link.RawID = ""
 			}

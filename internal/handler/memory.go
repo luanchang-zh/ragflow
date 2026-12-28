@@ -836,6 +836,7 @@ func (h *MemoryHandler) UpdateMessage(c *gin.Context) {
 //
 
 func (h *MemoryHandler) GetMessageContent(c *gin.Context) {
+
 	memoryID, messageID, err := parseMemoryMessagePath(c.Param("memory_message"))
 	if err != nil {
 		common.RespondError(c, common.CodeArgumentError, err.Error())

@@ -181,14 +181,7 @@ func TestMemorySessionContextSplitsHistoryByOriginAndExcludesOwnRecall(t *testin
 	}
 }
 
-func TestMemoryMessageFromTaskInputKeepsOriginOnlyWhenPresent(t *testing.T) {
-	hook, err := memoryMessageFromTaskInput(entity.JSONMap{
-		"agent_id": "dsh", "session_id": "s1", "origin": memorypkg.OriginHook,
-		"turns": []any{map[string]any{"user_input": "u", "agent_response": "a", "conversation_at": "2026-12-24 10:00:00"}},
-	})
-	if err != nil || hook.Origin != memorypkg.OriginHook {
-		t.Fatalf("hook task input origin = %+v err=%v", hook, err)
-	}
+func TestOrdinaryTaskHasNoHookOrigin(t *testing.T) {
 	ordinary, err := memoryMessageFromTaskInput(entity.JSONMap{
 		"agent_id": "dsh", "session_id": "s1",
 		"turns": []any{map[string]any{"user_input": "u", "agent_response": "a", "conversation_at": "2026-12-24 10:00:00"}},

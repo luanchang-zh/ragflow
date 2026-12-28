@@ -185,7 +185,6 @@ source records in the search result.`)
 
 func runMemoryFlushCLI(args []string, explicitConfigPath string, hasExplicitConfig bool, stdout, stderr io.Writer, env MemoryCLIEnv) int {
 	format := "json"
-	onlyBatch := ""
 	for i := 0; i < len(args); i++ {
 		name, val, hasInline := strings.Cut(args[i], "=")
 		nextVal := func() (string, bool) {
@@ -223,7 +222,6 @@ func runMemoryFlushCLI(args []string, explicitConfigPath string, hasExplicitConf
 				fmt.Fprintln(stderr, "Error: --batch requires a batch id.")
 				return 2
 			}
-			onlyBatch = strings.TrimSpace(v)
 		default:
 			fmt.Fprintf(stderr, "Error: unknown flush flag %q.\n", name)
 			return 2
@@ -234,30 +232,19 @@ func runMemoryFlushCLI(args []string, explicitConfigPath string, hasExplicitConf
 		fmt.Fprintf(stderr, "Error: %s\n", memorypkg.RedactDiagnostic(err.Error()))
 		return 2
 	}
-	cfg, err := loadMemoryConfig(configPath)
-	if err != nil {
+	if _, err := loadMemoryConfig(configPath); err != nil {
 		fmt.Fprintf(stderr, "Error: %s\n", memorypkg.RedactDiagnostic(err.Error()))
 		return 2
 	}
-	settings := agentHookSettings{
-		Config:  cfg,
-		BaseURL: memoryBaseURL(cfg, env),
-		UserID:  cfg.Identity,
-	}
-	summary, flushErr := runAgentFlush(settings, env, onlyBatch)
-	if flushErr != nil {
-		fmt.Fprintf(stderr, "Error: %s\n", memorypkg.RedactDiagnostic(flushErr.Error()))
-		return 1
-	}
+	// Delivery is owned by the single Desktop spool consumer. The CLI command
+	// remains a local entry point: no network I/O and no retry scheduling.
+	summary := &agentFlushSummary{ManagedBy: "desktop-spool"}
 	if format == "json" {
 		encoded, _ := json.Marshal(summary)
 		fmt.Fprintln(stdout, string(encoded))
 		return 0
 	}
-	fmt.Fprintf(stdout, "Flush completed: sealed=%d uploaded=%d deduplicated=%d retry=%d frozen=%d quarantined=%d skipped=%d\n",
+	fmt.Fprintf(stdout, "Flush is managed by the Desktop spool consumer: sealed=%d uploaded=%d deduplicated=%d retry=%d frozen=%d quarantined=%d skipped=%d\n",
 		summary.SealedCount, summary.UploadedCount, summary.Deduplicated, summary.RetryCount, summary.FrozenCount, summary.QuarantinedCount, summary.SkippedCount)
-	for _, e := range summary.Errors {
-		fmt.Fprintln(stderr, "Warning: "+memorypkg.RedactDiagnostic(e))
-	}
 	return 0
 }

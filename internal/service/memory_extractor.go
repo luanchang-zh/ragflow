@@ -189,7 +189,7 @@ func memoryWindowSources(taskID, conversation string, turns []MemoryTurn, window
 	spans := make([]memoryTurnSpan, 0, len(turns))
 	pos := 0
 	for i, turn := range turns {
-		text := renderFactsTranscript([]MemoryTurn{turn})
+		text := renderTranscript([]MemoryTurn{turn})
 		spans = append(spans, memoryTurnSpan{pos, pos + len(text), i + 1})
 		pos += len(text) + 1
 	}
@@ -308,11 +308,15 @@ func (s *MemoryMessageService) runClaimedMemoryTask(ctx context.Context, task *e
 	defer stop()
 
 	resumeTask := s.resumeMemoryTask
-	if s.resumeTask != nil {
-		resumeTask = s.resumeTask
-	}
-	if memoryTaskKind(task) == entity.MemoryTaskKindConsolidate {
+	switch memoryTaskKind(task) {
+	case entity.MemoryTaskKindConsolidate:
 		resumeTask = s.resumeConsolidationTask
+	case entity.MemoryTaskKindVectorize:
+		resumeTask = s.resumeVectorizeTask
+	default:
+		if s.resumeTask != nil {
+			resumeTask = s.resumeTask
+		}
 	}
 	err := func() (err error) {
 		defer func() {
@@ -485,11 +489,7 @@ func (s *MemoryMessageService) resumeMemoryTask(ctx context.Context, task *entit
 			return nil
 		}
 		var err error
-		if raw, _ := task.Input["raw_source"].(bool); raw {
-			msg, err = s.loadRawTaskInput(ctx, task)
-		} else {
-			msg, err = memoryMessageFromTaskInput(task.Input)
-		}
+		msg, err = memoryMessageFromTaskInput(task.Input)
 		if err != nil {
 			return fmt.Errorf("%w: decode task %s input: %v", errPermanentMemoryTask, task.TaskID, err)
 		}
@@ -501,9 +501,19 @@ func (s *MemoryMessageService) resumeMemoryTask(ctx context.Context, task *entit
 		if err := memoryTaskContextError(ctx); err != nil {
 			return err
 		}
-		if raw, _ := task.Input["raw_source"].(bool); raw {
-			if err := s.rawTaskSourceValid(ctx, task); err != nil {
+		raw, _ := task.Input["raw_source"].(bool)
+		if raw {
+			row, err := s.rawTaskDocument(ctx, task)
+			if err != nil {
 				return err
+			}
+			if !inputLoaded && task.State != entity.MemoryTaskStateStored {
+				var stored storedRawCapture
+				if err := json.Unmarshal([]byte(memoryStringParam(row["raw_input_json"])), &stored); err != nil {
+					return fmt.Errorf("%w: decode Raw source: %v", errPermanentMemoryTask, err)
+				}
+				msg = stored.MemoryMessage
+				inputLoaded = true
 			}
 		}
 		switch task.State {
@@ -512,7 +522,7 @@ func (s *MemoryMessageService) resumeMemoryTask(ctx context.Context, task *entit
 				return err
 			}
 			prepared, _ := task.Input[memorySourcePreparationKey].(bool)
-			if !prepared {
+			if !raw && !prepared {
 				if err := s.verifyLegacyMemorySource(ctx, task); err != nil {
 					return err
 				}
@@ -722,7 +732,7 @@ func (s *MemoryMessageService) extractByLLM(ctx context.Context, mem *CreateMemo
 	if msg.Origin == memorypkg.OriginHook {
 		chunks, windowSources = hookFactsChunks(taskID, turns, earlier, memoryScopeContext(mem))
 	} else {
-		conversation := renderFactsTranscript(turns)
+		conversation := renderTranscript(turns)
 		windows := splitMemoryWindows(conversation, s.memories.effectiveIngestConfig().WindowChars)
 		if len(windows) == 0 {
 			windows = []string{conversation}
@@ -904,8 +914,6 @@ func memoryMessageFromTaskInput(input entity.JSONMap) (MemoryMessage, error) {
 		CreatedAt:              stringFromJSONMap(input, "conversation_at"),
 		OriginalConversationAt: stringFromJSONMap(input, "original_conversation_at"),
 		Turns:                  turnsFromTaskInput(input["turns"]),
-		Origin:                 stringFromJSONMap(input, "origin"),
-		Host:                   stringFromJSONMap(input, "host"),
 	}
 	if msg.AgentID == "" {
 		return MemoryMessage{}, errors.New("agent_id is required")
@@ -942,32 +950,12 @@ func turnsFromTaskInput(value any) []MemoryTurn {
 	}
 	turns := make([]MemoryTurn, 0, len(raw))
 	for _, turn := range raw {
-		mt := MemoryTurn{
+		turns = append(turns, MemoryTurn{
 			UserInput:              stringFromJSONMap(turn, "user_input"),
 			AgentResponse:          stringFromJSONMap(turn, "agent_response"),
 			CreatedAt:              stringFromJSONMap(turn, "conversation_at"),
 			OriginalConversationAt: stringFromJSONMap(turn, "original_conversation_at"),
-			TurnStatus:             stringFromJSONMap(turn, "turn_status"),
-		}
-		if rawProgress, ok := turn["progress"]; ok && rawProgress != nil {
-			if encoded, err := json.Marshal(rawProgress); err == nil {
-				_ = json.Unmarshal(encoded, &mt.Progress)
-			}
-		}
-		if rawExec, ok := turn["execution"]; ok && rawExec != nil {
-			if encoded, err := json.Marshal(rawExec); err == nil {
-				_ = json.Unmarshal(encoded, &mt.Execution)
-			}
-		}
-		if omitted, ok := turn["execution_omitted"]; ok && omitted != nil {
-			mt.ExecutionOmitted = int(memoryFloatParam(omitted, 0))
-		}
-		if rawAtt, ok := turn["attachments"]; ok && rawAtt != nil {
-			if encoded, err := json.Marshal(rawAtt); err == nil {
-				_ = json.Unmarshal(encoded, &mt.Attachments)
-			}
-		}
-		turns = append(turns, mt)
+		})
 	}
 	return turns
 }

@@ -511,21 +511,11 @@ func (s *MemoryMessageService) ReconcileMemoryTasks(ctx context.Context, limit i
 		return errors.New("memory task publisher is not initialized")
 	}
 
-	var reconcileErr error
-	if s.memories.db.Migrator().HasTable(&entity.MemoryCaptureOperation{}) {
-		reconcileErr = errors.Join(reconcileErr, s.memories.ReconcileRawWrites(ctx, limit))
-	}
-	if s.memories.db.Migrator().HasTable(&entity.MemoryRawSource{}) {
-		vectorCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if err := s.memories.ReconcileRawVectors(vectorCtx, limit); err != nil {
-			common.Warn(fmt.Sprintf("memory: raw vectors remain pending: %v", err))
-		}
-		cancel()
-	}
 	tasks, err := s.memoryTaskDAO.ListDue(ctx, s.memories.db, memoryNow(), limit)
 	if err != nil {
-		return errors.Join(reconcileErr, fmt.Errorf("memory: list due tasks: %w", err))
+		return fmt.Errorf("memory: list due tasks: %w", err)
 	}
+	var reconcileErr error
 	// Per-pass cache so repeated tasks for the same memory look the config up
 	// once, not once per task.
 	tenantByMemory := make(map[string]string)
@@ -689,15 +679,12 @@ func buildRawMessage(
 // preparing protocol. Older pending tasks can predate their raw document.
 const memorySourcePreparationKey = "source_preparation"
 
-// buildMemoryTaskRecords constructs the UI projection and authoritative
-// execution record that are inserted atomically before publishing a wake-up.
-func buildMemoryTaskRecords(rawMessageID int64, memoryID string, msg MemoryMessage) (*entity.Task, *entity.MemoryTask) {
-	taskID := newUUIDString()
+func newMemoryTaskProjection(rawMessageID int64, memoryID string) *entity.Task {
 	progressMsg := ""
 	digest := fmt.Sprintf("%d", rawMessageID)
 	beginAt := memoryNow()
-	task := &entity.Task{
-		ID:          taskID,
+	return &entity.Task{
+		ID:          newUUIDString(),
 		DocID:       memoryID,
 		TaskType:    common.TaskTypeMemory,
 		Progress:    0,
@@ -705,6 +692,12 @@ func buildMemoryTaskRecords(rawMessageID int64, memoryID string, msg MemoryMessa
 		BeginAt:     &beginAt,
 		Digest:      &digest,
 	}
+}
+
+// buildMemoryTaskRecords constructs the UI projection and authoritative
+// execution record that are inserted atomically before publishing a wake-up.
+func buildMemoryTaskRecords(rawMessageID int64, memoryID string, msg MemoryMessage) (*entity.Task, *entity.MemoryTask) {
+	task := newMemoryTaskProjection(rawMessageID, memoryID)
 	clock := msg.lastTurnAt()
 	if !clock.valid {
 		clock.at = memoryNow()
@@ -745,28 +738,13 @@ func buildMemoryTaskRecords(rawMessageID int64, memoryID string, msg MemoryMessa
 			if turn.OriginalConversationAt != "" {
 				turnInput["original_conversation_at"] = turn.OriginalConversationAt
 			}
-			if len(turn.Execution) > 0 {
-				turnInput["execution"] = turn.Execution
-			}
-			if len(turn.Progress) > 0 {
-				turnInput["progress"] = turn.Progress
-			}
-			if turn.ExecutionOmitted > 0 {
-				turnInput["execution_omitted"] = turn.ExecutionOmitted
-			}
-			if len(turn.Attachments) > 0 {
-				turnInput["attachments"] = turn.Attachments
-			}
-			if turn.TurnStatus != "" {
-				turnInput["turn_status"] = turn.TurnStatus
-			}
 			encoded = append(encoded, turnInput)
 		}
 		input["turns"] = encoded
 	}
-	expires := beginAt.Add(memoryTaskLeaseTTL)
+	expires := task.BeginAt.Add(memoryTaskLeaseTTL)
 	memoryTask := &entity.MemoryTask{
-		TaskID:         taskID,
+		TaskID:         task.ID,
 		MemoryID:       memoryID,
 		SourceID:       rawMessageID,
 		Input:          input,

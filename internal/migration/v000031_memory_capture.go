@@ -20,26 +20,13 @@ import (
 	"context"
 
 	"gorm.io/gorm"
-
-	"ragflow/internal/entity"
 )
 
 func init() {
-	register("Add memory capture operations and raw sources", addMemoryCaptureSchema)
+	register("Reserve memory capture schema version", addMemoryCaptureSchema)
 }
 
-func addMemoryCaptureSchema(ctx context.Context, db *gorm.DB) error {
-	m := db.WithContext(ctx).Migrator()
-	for _, table := range []any{&entity.MemoryCaptureOperation{}, &entity.MemoryRawSource{}} {
-		if !m.HasTable(table) {
-			if err := m.CreateTable(table); err != nil {
-				return err
-			}
-		}
-	}
-	// A previous attempt may have committed the table before creating its retry index.
-	if !m.HasIndex(&entity.MemoryCaptureOperation{}, "idx_memory_capture_due") {
-		return m.CreateIndex(&entity.MemoryCaptureOperation{}, "idx_memory_capture_due")
-	}
+// Keep version 31 so an existing desktop database is never treated as newer than the application.
+func addMemoryCaptureSchema(_ context.Context, _ *gorm.DB) error {
 	return nil
 }

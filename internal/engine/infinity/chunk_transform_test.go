@@ -1013,6 +1013,11 @@ func TestDropUndeclaredFieldsKeepsEveryMappingColumn(t *testing.T) {
 	for column := range messageColumns {
 		row[column] = "v"
 	}
+	for _, field := range []string{"capture_key", "payload_hash"} {
+		if _, ok := messageColumns[field]; !ok {
+			t.Fatalf("message_infinity_mapping.json is missing %s", field)
+		}
+	}
 	before := len(row)
 
 	if err := (&Engine{mappingFileName: "infinity_mapping.json"}).dropUndeclaredFields("ragflow_t_kb", []map[string]interface{}{row}, map[string]bool{}); err != nil {

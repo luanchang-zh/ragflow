@@ -116,17 +116,6 @@ func readOrCreateInstanceID(dataDir string) (string, error) {
 	return id, nil
 }
 
-func localAPIBaseURL(listener net.Listener) string {
-	if listener == nil {
-		return ""
-	}
-	addr, ok := listener.Addr().(*net.TCPAddr)
-	if !ok || addr == nil {
-		return ""
-	}
-	return "http://" + net.JoinHostPort("127.0.0.1", fmt.Sprintf("%d", addr.Port))
-}
-
 // StartLocalMemoryMCP starts the loopback-only direct MCP listener and writes
 // the dynamic discovery file. The instance id is stable for the data directory;
 // the port and control credential are regenerated per process.

@@ -3,6 +3,8 @@
   "origin_kwd": {"type": "varchar", "default": ""},
   "host_kwd": {"type": "varchar", "default": ""},
   "raw_input_json": {"type": "varchar", "default": ""},
+  "capture_key": {"type": "varchar", "default": ""},
+  "payload_hash": {"type": "varchar", "default": ""},
   "message_id": {"type": "integer", "default": 0},
   "message_type_kwd": {"type": "varchar", "default": ""},
   "source_id": {"type":  "integer", "default": 0},

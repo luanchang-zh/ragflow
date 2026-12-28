@@ -18,21 +18,28 @@
 //
 // It listens to the event-sourced session log (`session/event`) and the
 // `agent/pre-step` waterfall. Human prompts are forwarded locally to the
-// RAGFlow CLI hook at pre-step, which captures them in the local queue and
-// returns the first-turn/post-compaction recall reminder that is injected into
-// the same request. Tool calls/results, final assistant text, turn end,
-// compaction and session lifecycle events are streamed from the session log.
-// No transcript files are ever opened and no network call is made here.
+// RAGFlow CLI hook at pre-step, which stores the turn-start snapshot and
+// returns the first-turn/post-compaction recall reminder injected into the
+// same request. Public assistant text, paired tool calls/results and bounded
+// subagent evidence are aggregated in memory per session/turn; only
+// `turn/end` publishes one complete Turn to the local CLI spool. Paused or
+// interrupted-and-resumed turns keep their in-memory buffer until the host
+// actually ends the turn. `session/disposed` writes only the end marker and
+// releases memory. No transcript files are opened and no network call is made.
 
 import {
   buildEvent,
-  contentAttachments,
-  contentText,
+  clearSessionState,
   digestSessionEvent,
+  finalizeSubagent,
+  initPluginState,
   isSubagentSession,
   name,
   parentSessionID,
   preStepPromptEvent,
+  recordSubagentPrompt,
+  rememberPrompt,
+  rememberSubagentSession,
   reminderUserMessage,
   runHook,
   sessionID,
@@ -49,52 +56,16 @@ export function apply(ctx, rawConfig = {}) {
     configPath: rawConfig.configPath || '',
     queueDir: rawConfig.queueDir || '',
   }
-  const state = {
-    lastAssistant: new Map(),
-    assistantEntries: new Map(),
-    toolCalls: new Map(),
-    pendingReminder: new Map(),
-    subagents: new Map(),
-    subagentEvidence: new Map(),
-    subagentStarted: new Set(),
-    subagentDone: new Set(),
-  }
+  const state = initPluginState()
 
-  const rememberSubagent = (session) => {
-    if (!isSubagentSession(session)) return ''
-    const child = sessionID(session)
-    const parent = parentSessionID(session)
-    if (child && parent && child !== parent) state.subagents.set(child, parent)
-    return child
-  }
-
-  const addEvidence = (child, line) => {
-    if (!child || !line) return
-    const list = state.subagentEvidence.get(child) || []
-    if (list.length < 8) list.push(String(line).replace(/\s+/g, ' ').slice(0, 180))
-    state.subagentEvidence.set(child, list)
-  }
-
-  const stopSubagent = (child, event) => {
-    const parent = state.subagents.get(child) || ''
-    if (!parent || state.subagentDone.has(child)) return
-    const result = state.lastResponse?.get(child) || ''
-    const evidence = state.subagentEvidence.get(child) || []
-    const summary = [
-      result,
-      evidence.length ? `Evidence: ${evidence.join('; ')}` : '',
-    ].filter(Boolean).join('\n').slice(0, 280)
-    state.subagentDone.add(child)
-    runHook(config, buildEvent('dsh', parent, 'SubagentStop', {
-      agent_id: child,
-      agent_type: 'subagent',
-      last_assistant_message: summary,
-    }))
+  const isChildSession = (session) => {
+    const id = sessionID(session)
+    return isSubagentSession(session) || state.subagents.has(id)
   }
 
   ctx.on('session/created', (session) => {
     try {
-      const child = rememberSubagent(session)
+      const child = rememberSubagentSession(state, session)
       if (child) return
       const id = sessionID(session)
       if (!id) return
@@ -111,29 +82,18 @@ export function apply(ctx, rawConfig = {}) {
   ctx.on('session/event', (session, event) => {
     try {
       const id = sessionID(session)
-      const isChild = isSubagentSession(session) || state.subagents.has(id)
-      if (isChild) {
-        rememberSubagent(session)
-        const data = event?.data || {}
-        if (event?.type === 'tool/call') {
-          const args = data.arguments && typeof data.arguments === 'object'
-            ? (data.arguments.command || data.arguments.path || data.arguments.file_path || '')
-            : String(data.arguments || '')
-          addEvidence(id, `${data.name || 'tool'} ${args}`)
-        } else if (event?.type === 'tool/result') {
-          const error = data.error?.reason || data.error?.name || data.error?.code
-          addEvidence(id, `result${error ? ' error: ' + error : ''}`)
-        }
-        const outgoing = digestSessionEvent(state, session, event)
-        if (event?.type === 'turn/end') stopSubagent(id)
-        else if (outgoing) {
-          // Child public messages stay associated with the parent turn through
-          // the bounded SubagentStop summary; they are not separate sessions.
-        }
+      if (!id) return
+      if (isChildSession(session)) {
+        rememberSubagentSession(state, session)
+        digestSessionEvent(state, session, event)
         return
       }
       const outgoing = digestSessionEvent(state, session, event)
-      if (outgoing) runHook(config, outgoing)
+      if (outgoing) {
+        // Only turn/end completion events (plus SessionStart/compact markers)
+        // are sent to the local CLI; intermediate tool events stay local.
+        runHook(config, outgoing)
+      }
     } catch {
       // Hook failures are isolated from the host session.
     }
@@ -142,28 +102,23 @@ export function apply(ctx, rawConfig = {}) {
   if (typeof ctx.on === 'function') {
     ctx.on('session/disposed', (session) => {
       try {
-        const sessionId = sessionID(session)
-        if (!sessionId) return
-        if (isSubagentSession(session) || state.subagents.has(sessionId)) {
-          stopSubagent(sessionId, undefined)
-          state.subagents.delete(sessionId)
-          state.subagentEvidence.delete(sessionId)
-          state.subagentStarted.delete(sessionId)
-          state.subagentDone.delete(sessionId)
-          state.lastResponse?.delete(sessionId)
-          state.toolCalls?.delete(sessionId)
+        const id = sessionID(session)
+        if (!id) return
+        if (isChildSession(session)) {
+          finalizeSubagent(state, id)
+          state.subagents.delete(id)
+          state.subagentEvidence?.delete?.(id)
+          state.subagentDone?.delete?.(id)
+          clearSessionState(state, id)
           return
         }
-        state.lastAssistant.delete(sessionId)
-        state.assistantEntries.delete(sessionId)
-        state.toolCalls?.clear?.()
-        state.pendingReminder.delete(sessionId)
         runHook(config, {
           host: 'dsh',
           hook_event_name: 'SessionEnd',
-          session_id: sessionId,
+          session_id: id,
           timestamp: new Date().toISOString(),
         })
+        clearSessionState(state, id)
       } catch {
         // ignore
       }
@@ -173,36 +128,17 @@ export function apply(ctx, rawConfig = {}) {
   ctx.on('agent/pre-step', async (payload, next) => {
     const agent = payload?.agent
     const session = agent?.session || agent
-    rememberSubagent(session)
     const sessionId = String(agent?.id ?? sessionID(session))
-    const isChild = isSubagentSession(session) || state.subagents.has(sessionId)
-    if (isChild) {
-      try {
-        const outgoing = preStepPromptEvent(agent, payload)
-        const parent = state.subagents.get(sessionId) || parentSessionID(session)
-        if (outgoing && parent) {
-          if (!state.subagentStarted.has(sessionId)) {
-            state.subagentStarted.add(sessionId)
-            runHook(config, buildEvent('dsh', parent, 'SubagentStart', {
-              agent_id: sessionId,
-              agent_type: 'subagent',
-            }))
-          }
-          runHook(config, buildEvent('dsh', parent, 'UserPromptSubmit', {
-            agent_id: sessionId,
-            prompt: outgoing.prompt,
-            attachments: outgoing.attachments,
-            cwd: outgoing.cwd,
-          }))
-        }
-      } catch {
-        // Child capture stays isolated from the parent step.
-      }
-      return await next()
-    }
     try {
+      if (isChildSession(session)) {
+        const outgoing = preStepPromptEvent(agent, payload)
+        if (outgoing) recordSubagentPrompt(state, sessionId, outgoing)
+        // Child prompts are subagent task evidence, never human turns.
+        return await next()
+      }
       const outgoing = preStepPromptEvent(agent, payload)
       if (outgoing) {
+        rememberPrompt(state, sessionId, outgoing)
         const reminder = runHook(config, outgoing)
         if (reminder) state.pendingReminder.set(sessionId, reminder)
       }
@@ -210,7 +146,10 @@ export function apply(ctx, rawConfig = {}) {
       // A local capture failure must never block the step.
     }
     const decision = await next()
-    if (!decision || decision.kind === 'reject') return decision
+    if (!decision || decision.kind === 'reject') {
+      state.pendingReminder.delete(sessionId)
+      return decision
+    }
     const reminder = state.pendingReminder.get(sessionId)
     if (!reminder) return decision
     state.pendingReminder.delete(sessionId)

@@ -31,12 +31,11 @@ const (
 	ModeReadOnly    = "read_only"
 	ModeDisabled    = "disabled"
 
-	DefaultFlushTurns          = 5
-	DefaultFlushChars          = 32000
-	DefaultFlushIdleMinutes    = 5
-	DefaultQueueMaxBytes       = 256 << 20
-	DefaultIncompleteExpireHrs = 24
-	DefaultMaxRequestBytes     = 1 << 20
+	DefaultFlushTurns       = 5
+	DefaultFlushChars       = 32000
+	DefaultFlushIdleMinutes = 5
+	DefaultQueueMaxBytes    = 256 << 20
+	DefaultMaxRequestBytes  = 1 << 20
 
 	MemoryIDHeader = "X-RAGFlow-Memory"
 )
@@ -68,20 +67,19 @@ func (t HostTarget) RemindersEnabled() bool {
 // FileConfig is the trusted local agent-memory configuration shared by the
 // desktop target selection, the Hook queue and read-only CLI commands.
 type FileConfig struct {
-	Version               int                   `json:"version"`
-	ServerURL             string                `json:"server_url,omitempty"`
-	APIKey                string                `json:"api_key,omitempty"`
-	Hosts                 map[string]HostTarget `json:"hosts,omitempty"`
-	DefaultHost           string                `json:"default_host,omitempty"`
-	RemindEnabled         *bool                 `json:"remind_enabled,omitempty"`
-	FlushTurns            int                   `json:"flush_turns,omitempty"`
-	FlushChars            int                   `json:"flush_chars,omitempty"`
-	FlushIdleMinutes      int                   `json:"flush_idle_minutes,omitempty"`
-	FlushOnSessionEnd     *bool                 `json:"flush_on_session_end,omitempty"`
-	QueueMaxBytes         int64                 `json:"queue_max_bytes,omitempty"`
-	IncompleteExpiryHours int                   `json:"incomplete_expiry_hours,omitempty"`
-	MaxRequestBytes       int                   `json:"max_request_bytes,omitempty"`
-	MCPEndpoint           string                `json:"mcp_endpoint,omitempty"`
+	Version           int                   `json:"version"`
+	ServerURL         string                `json:"server_url,omitempty"`
+	APIKey            string                `json:"api_key,omitempty"`
+	Hosts             map[string]HostTarget `json:"hosts,omitempty"`
+	DefaultHost       string                `json:"default_host,omitempty"`
+	RemindEnabled     *bool                 `json:"remind_enabled,omitempty"`
+	FlushTurns        int                   `json:"flush_turns,omitempty"`
+	FlushChars        int                   `json:"flush_chars,omitempty"`
+	FlushIdleMinutes  int                   `json:"flush_idle_minutes,omitempty"`
+	FlushOnSessionEnd *bool                 `json:"flush_on_session_end,omitempty"`
+	QueueMaxBytes     int64                 `json:"queue_max_bytes,omitempty"`
+	MaxRequestBytes   int                   `json:"max_request_bytes,omitempty"`
+	MCPEndpoint       string                `json:"mcp_endpoint,omitempty"`
 	// LocalInstanceID is the stable desktop data-directory identity written
 	// when setup binds a host to a local desktop instance. Dynamic ports and
 	// credentials are re-discovered per invocation and never stored here.
@@ -96,14 +94,13 @@ type FileConfig struct {
 
 func DefaultFileConfig() FileConfig {
 	return FileConfig{
-		Version:               1,
-		Hosts:                 map[string]HostTarget{},
-		FlushTurns:            DefaultFlushTurns,
-		FlushChars:            DefaultFlushChars,
-		FlushIdleMinutes:      DefaultFlushIdleMinutes,
-		QueueMaxBytes:         DefaultQueueMaxBytes,
-		IncompleteExpiryHours: DefaultIncompleteExpireHrs,
-		MaxRequestBytes:       DefaultMaxRequestBytes,
+		Version:          1,
+		Hosts:            map[string]HostTarget{},
+		FlushTurns:       DefaultFlushTurns,
+		FlushChars:       DefaultFlushChars,
+		FlushIdleMinutes: DefaultFlushIdleMinutes,
+		QueueMaxBytes:    DefaultQueueMaxBytes,
+		MaxRequestBytes:  DefaultMaxRequestBytes,
 	}
 }
 
@@ -131,9 +128,6 @@ func (c *FileConfig) ApplyDefaults() {
 	}
 	if c.QueueMaxBytes <= 0 {
 		c.QueueMaxBytes = d.QueueMaxBytes
-	}
-	if c.IncompleteExpiryHours <= 0 {
-		c.IncompleteExpiryHours = d.IncompleteExpiryHours
 	}
 	if c.MaxRequestBytes <= 0 {
 		c.MaxRequestBytes = d.MaxRequestBytes
@@ -312,4 +306,17 @@ func DefaultConfigPath() string {
 		return ""
 	}
 	return filepath.Join(dir, "ragflow", "agent-memory", "config.json")
+}
+
+// DefaultStateDirPath resolves the private local state directory holding the
+// Turn Spool shared by the CLI hooks and the Desktop consumer.
+func DefaultStateDirPath() string {
+	if v := strings.TrimSpace(os.Getenv("RAGFLOW_AGENT_MEMORY_STATE_DIR")); v != "" {
+		return filepath.Clean(v)
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(dir) == "" {
+		return ""
+	}
+	return filepath.Join(dir, "ragflow", "agent-memory")
 }

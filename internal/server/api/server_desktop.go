@@ -44,6 +44,7 @@ import (
 	"ragflow/internal/dao"
 	"ragflow/internal/engine"
 	"ragflow/internal/engine/kvrocks"
+	memorypkg "ragflow/internal/memory"
 	"ragflow/internal/server"
 	"ragflow/internal/server/bootstrap"
 	desktopruntime "ragflow/internal/server/desktop"
@@ -320,6 +321,51 @@ func Run(ctx context.Context, serverName string, arguments *bootstrap.ServerArgs
 
 	// Start server in a goroutine
 	go bootstrap.Serve(serverName, srv, apiListener, errorChannel)
+	// Start the single Desktop Turn Spool consumer after the HTTP listener and
+	// serve loop exist. The regular server build never reaches this path. Its
+	// context is cancelled before the API server shuts down so no scan starts
+	// during shutdown.
+	var (
+		spoolCancel context.CancelFunc
+		spoolDone   chan struct{}
+	)
+	stopSpoolConsumer := func() {
+		if spoolCancel == nil {
+			return
+		}
+		spoolCancel()
+		<-spoolDone
+		spoolCancel = nil
+		spoolDone = nil
+	}
+	defer stopSpoolConsumer()
+	if apiEndpoint != "" && localMemory != nil {
+		ownerUserID := ""
+		if desktopIdentity != nil && desktopIdentity.User != nil {
+			ownerUserID = desktopIdentity.User.ID
+		}
+		spoolStateDir := memorypkg.DefaultStateDirPath()
+		if strings.TrimSpace(spoolStateDir) != "" && strings.TrimSpace(memorypkg.DefaultConfigPath()) != "" {
+			spoolCtx, cancelSpool := context.WithCancel(ctx)
+			spoolCancel = cancelSpool
+			done := make(chan struct{})
+			spoolDone = done
+			consumer := memorypkg.NewSpoolConsumer(memorypkg.SpoolConsumerOptions{
+				StateDir:    spoolStateDir,
+				ConfigPath:  memorypkg.DefaultConfigPath(),
+				Endpoint:    apiEndpoint,
+				InstanceID:  localMemory.InstanceID,
+				OwnerUserID: ownerUserID,
+				Logf: func(format string, args ...any) {
+					common.Info(fmt.Sprintf(format, args...))
+				},
+			})
+			go func() {
+				defer close(done)
+				consumer.Run(spoolCtx)
+			}()
+		}
+	}
 	// Start heartbeat reporter to admin server
 	if hb := bootstrap.StartHeartbeat(
 		common.ServerTypeAPI,
@@ -350,6 +396,7 @@ func Run(ctx context.Context, serverName string, arguments *bootstrap.ServerArgs
 		common.Error("Server failed; shutting down", err)
 	}
 	common.Info("Shutting down server...")
+	stopSpoolConsumer()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer shutdownCancel()

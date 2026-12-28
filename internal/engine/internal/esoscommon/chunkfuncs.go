@@ -560,6 +560,16 @@ func MemoryMessageExtraProperties() map[string]interface{} {
 			"type":  "keyword",
 			"index": false,
 		},
+		// Weak hook-capture idempotency fields. capture_key is searched with an
+		// exact term filter; payload_hash is returned with _source but never
+		// indexed.
+		"capture_key": map[string]interface{}{
+			"type": "keyword",
+		},
+		"payload_hash": map[string]interface{}{
+			"type":  "keyword",
+			"index": false,
+		},
 		"consolidated_at": dateField(),
 		// consolidation_failed_at marks a row the pass could not merge, so a
 		// retry skips it and an operator can find it. One column carries the mark

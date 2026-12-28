@@ -27,6 +27,7 @@ import (
 	"ragflow/internal/common"
 	"ragflow/internal/dao"
 	"ragflow/internal/entity"
+	memorypkg "ragflow/internal/memory"
 )
 
 // withMemoryWork commits the task, UI projection and consolidation decision
@@ -351,7 +352,9 @@ func (s *MemoryMessageService) finishConsolidation(ctx context.Context, task *en
 }
 
 func (s *MemoryMessageService) recordMemoryFailure(ctx context.Context, task *entity.MemoryTask, owner, reason string, terminal bool) error {
+	reason = memorypkg.RedactDiagnostic(reason)
 	consolidating := memoryTaskKind(task) == entity.MemoryTaskKindConsolidate
+	vectorizing := memoryTaskKind(task) == entity.MemoryTaskKindVectorize
 	update := func(tx *gorm.DB) error {
 		now := memoryNow()
 		var ok bool
@@ -369,7 +372,7 @@ func (s *MemoryMessageService) recordMemoryFailure(ctx context.Context, task *en
 		}
 		return nil
 	}
-	if !terminal && !consolidating {
+	if vectorizing || (!terminal && !consolidating) {
 		return s.memoryTaskDAO.WithOwnedTask(ctx, s.memories.db, task.TaskID, owner, memoryNow, func(tx *gorm.DB, _ *entity.MemoryTask) error {
 			return update(tx)
 		})
@@ -496,9 +499,7 @@ func (s *MemoryService) hasMemorySource(ctx context.Context, tenantID, memoryID 
 	if err != nil || row == nil {
 		return false, err
 	}
-	status := memoryStringParam(row["status"])
-	return row["message_type"] == "raw" && memoryStringParam(row["forget_at"]) == "" &&
-		(status == "1" || status == "true"), nil
+	return visibleRawDocument(row), nil
 }
 
 // getMemoryDocument reads by the exact composite key used on writes. The

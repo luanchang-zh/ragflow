@@ -1391,6 +1391,8 @@ func TestMemoryMappingTopUpSendsOnlyMissingColumns(t *testing.T) {
 
 	// Now model an index that predates one extra column and the vector field.
 	delete(stored, "consolidation_failed_at")
+	delete(stored, "capture_key")
+	delete(stored, "payload_hash")
 	delete(stored, vectorField)
 	puts = nil
 	if err := engine.ensureMemoryMessageVectorMapping(t.Context(), indexName, vectorSize); err != nil {
@@ -1410,6 +1412,14 @@ func TestMemoryMappingTopUpSendsOnlyMissingColumns(t *testing.T) {
 	}
 	if _, ok := body.Properties[vectorField]; !ok {
 		t.Fatalf("missing vector field not added: %s", puts[0])
+	}
+	capture, _ := body.Properties["capture_key"].(map[string]interface{})
+	if capture["type"] != "keyword" {
+		t.Fatalf("capture_key not added as keyword: %s", puts[0])
+	}
+	payload, _ := body.Properties["payload_hash"].(map[string]interface{})
+	if payload["type"] != "keyword" || payload["index"] != false {
+		t.Fatalf("payload_hash not added as non-indexed keyword: %s", puts[0])
 	}
 	if _, ok := body.Properties["mentioned_at"]; ok {
 		t.Fatalf("an existing column was re-sent: %s", puts[0])

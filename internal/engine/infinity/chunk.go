@@ -340,6 +340,8 @@ var memoryRowExtraColumns = []struct {
 	{Name: "origin_kwd", Type: "varchar", Default: ""},
 	{Name: "host_kwd", Type: "varchar", Default: ""},
 	{Name: "raw_input_json", Type: "varchar", Default: ""},
+	{Name: "capture_key", Type: "varchar", Default: ""},
+	{Name: "payload_hash", Type: "varchar", Default: ""},
 	{Name: "fact_type_kwd", Type: "varchar", Default: ""},
 	{Name: "consolidated_at", Type: "varchar", Default: ""},
 	{Name: "consolidation_failed_at", Type: "varchar", Default: ""},
@@ -3134,7 +3136,7 @@ func convertSelectFields(output []string, isSkillIndex, isMemoryIndex bool) []st
 
 // memoryOptionalAgentColumns are the optional message columns added with the
 // Agent Memory capture path. Older Infinity memory tables never had them.
-var memoryOptionalAgentColumns = []string{"origin_kwd", "host_kwd", "raw_input_json"}
+var memoryOptionalAgentColumns = []string{"origin_kwd", "host_kwd", "raw_input_json", "capture_key", "payload_hash"}
 
 // memoryNeedsOptionalColumnCompat limits old-table compatibility work to
 // queries that project one of the newly added optional columns or apply a host
@@ -3149,6 +3151,11 @@ func memoryNeedsOptionalColumnCompat(columns []string, filter map[string]interfa
 	}
 	if value, ok := filter["host"]; ok && !utility.IsEmpty(value) {
 		return true
+	}
+	for _, field := range []string{"capture_key", "payload_hash"} {
+		if value, ok := filter[field]; ok && !utility.IsEmpty(value) {
+			return true
+		}
 	}
 	return false
 }
@@ -3180,20 +3187,24 @@ func pruneMemoryOptionalProjection(columns []string, tableColumns map[string]str
 	return out
 }
 
-// memoryHostFilterUnmatchable reports whether a host source filter was
-// requested on an old table that has no host_kwd. Skipping that table keeps the
-// source filter strict (no rows match) instead of dropping the filter and
+// memoryHostFilterUnmatchable reports whether a source/capture filter was
+// requested on an old table that lacks its column. Skipping that table keeps
+// the filter strict (no rows match) instead of dropping the filter and
 // returning every row.
 func memoryHostFilterUnmatchable(filter map[string]interface{}, tableColumns map[string]struct {
 	Type    string
 	Default interface{}
 }) bool {
-	value, ok := filter["host"]
-	if !ok || utility.IsEmpty(value) {
-		return false
+	for _, pair := range [][2]string{{"host", "host_kwd"}, {"capture_key", "capture_key"}, {"payload_hash", "payload_hash"}} {
+		value, ok := filter[pair[0]]
+		if !ok || utility.IsEmpty(value) {
+			continue
+		}
+		if _, exists := tableColumns[pair[1]]; !exists {
+			return true
+		}
 	}
-	_, exists := tableColumns["host_kwd"]
-	return !exists
+	return false
 }
 
 // rowFieldNames returns the sorted field names of the first row, so a failed

@@ -70,7 +70,9 @@ func (h *DesktopSettingsHandler) Get(c *gin.Context) {
 	common.RespondSuccess(c, view, "")
 }
 
-// Update saves the working directory the next start must use.
+// Update saves the working directory the next start must use. It cannot take
+// effect now: SQLite, the object store, the cache and the logs are all bound to
+// the directory the process started with, so the response says so explicitly.
 func (h *DesktopSettingsHandler) Update(c *gin.Context) {
 	if _, errorCode, errorMessage := GetUser(c); errorCode != common.CodeSuccess {
 		common.RespondError(c, errorCode, errorMessage)
@@ -87,6 +89,7 @@ func (h *DesktopSettingsHandler) Update(c *gin.Context) {
 		common.RespondError(c, common.CodeArgumentError, "invalid request body: "+err.Error())
 		return
 	}
+
 	clean, err := desktopruntime.ValidateDataDir(req.DataDir)
 	if err != nil {
 		common.RespondError(c, common.CodeArgumentError, err.Error())
@@ -101,6 +104,7 @@ func (h *DesktopSettingsHandler) Update(c *gin.Context) {
 		common.RespondError(c, common.CodeServerError, "save the desktop settings: "+err.Error())
 		return
 	}
+
 	common.RespondSuccess(c, gin.H{
 		"data_dir":         clean,
 		"saved_data_dir":   clean,

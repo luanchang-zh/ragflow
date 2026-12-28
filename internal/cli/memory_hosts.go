@@ -28,20 +28,8 @@ import (
 	memorypkg "ragflow/internal/memory"
 )
 
-var codexManagedEvents = []string{
-	"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
-	"Stop", "Interrupt", "SessionEnd", "PreCompact", "PostCompact",
-	"SubagentStart", "SubagentStop",
-}
-
-var workBuddyManagedEvents = []string{
-	"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
-	"Stop", "SessionEnd", "PreCompact", "PostCompact",
-}
-
-func agentHookEventUsesMatcher(event string) bool {
-	return event == "PreToolUse" || event == "PostToolUse"
-}
+var codexManagedEvents = memorypkg.HostCapabilitiesFor(memorypkg.HostCodex).NativeEvents
+var workBuddyManagedEvents = memorypkg.HostCapabilitiesFor(memorypkg.HostWorkBuddy).NativeEvents
 
 func quoteAgentShellArg(arg string) string {
 	if arg == "" {
@@ -123,12 +111,6 @@ func agentAsSlice(v any) []any {
 	return nil
 }
 
-func agentJSONEqual(a, b any) bool {
-	aj, _ := json.Marshal(a)
-	bj, _ := json.Marshal(b)
-	return string(aj) == string(bj)
-}
-
 func agentFirstStringField(m map[string]any, key string) string {
 	if v, ok := m[key].(string); ok {
 		return v
@@ -191,6 +173,24 @@ func groupsContainManagedAgentHook(groups []any, host string) bool {
 	return false
 }
 
+func clearManagedAgentHooks(hooks map[string]any, host string) bool {
+	changed := false
+	for event, raw := range hooks {
+		groups := agentAsSlice(raw)
+		if !groupsContainManagedAgentHook(groups, host) {
+			continue
+		}
+		changed = true
+		cleaned := removeManagedAgentHookGroups(groups, host)
+		if len(cleaned) == 0 {
+			delete(hooks, event)
+		} else {
+			hooks[event] = cleaned
+		}
+	}
+	return changed
+}
+
 // installAgentHooks merges managed hooks into a Codex hooks.json or WorkBuddy
 // settings.json while preserving every unrelated field and hook entry.
 func installAgentHooks(path, host, cliPath, configPath string, events []string) (bool, error) {
@@ -216,20 +216,16 @@ func installAgentHooks(path, host, cliPath, configPath string, events []string) 
 	if hooksMap == nil {
 		hooksMap = map[string]any{}
 	}
+	clearManagedAgentHooks(hooksMap, host)
 	desired := buildAgentHookCommand(cliPath, host, configPath)
 	for _, event := range events {
 		existing := agentAsSlice(hooksMap[event])
-		cleaned := removeManagedAgentHookGroups(existing, host)
 		group := map[string]any{
 			"hooks": []any{
 				map[string]any{"type": "command", "command": desired, "timeout": 5},
 			},
 		}
-		if agentHookEventUsesMatcher(event) {
-			group["matcher"] = ".*"
-		}
-		cleaned = append(cleaned, group)
-		hooksMap[event] = cleaned
+		hooksMap[event] = append(existing, group)
 	}
 	root["hooks"] = hooksMap
 	encoded, err := json.MarshalIndent(root, "", "  ")
@@ -269,20 +265,7 @@ func uninstallAgentHooks(path, host string) (bool, error) {
 	if !ok || hooksMap == nil {
 		return false, nil
 	}
-	changed := false
-	for event, raw := range hooksMap {
-		groups := agentAsSlice(raw)
-		cleaned := removeManagedAgentHookGroups(groups, host)
-		if len(cleaned) != len(groups) || !agentJSONEqual(groups, cleaned) {
-			changed = true
-		}
-		if len(cleaned) == 0 {
-			delete(hooksMap, event)
-		} else {
-			hooksMap[event] = cleaned
-		}
-	}
-	if !changed {
+	if !clearManagedAgentHooks(hooksMap, host) {
 		return false, nil
 	}
 	root["hooks"] = hooksMap

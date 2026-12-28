@@ -42,8 +42,9 @@ func TestMemoryOptionalColumnCompat(t *testing.T) {
 	}
 	if !memoryNeedsOptionalColumnCompat([]string{"id", "origin_kwd"}, nil) ||
 		!memoryNeedsOptionalColumnCompat([]string{"id", "raw_input_json"}, nil) ||
-		!memoryNeedsOptionalColumnCompat([]string{"id", "content"}, map[string]interface{}{"host": []string{"codex"}}) {
-		t.Fatal("optional projection or host source filter did not trigger compat")
+		!memoryNeedsOptionalColumnCompat([]string{"id", "content"}, map[string]interface{}{"host": []string{"codex"}}) ||
+		!memoryNeedsOptionalColumnCompat([]string{"id", "content"}, map[string]interface{}{"capture_key": "abc"}) {
+		t.Fatal("optional projection or source/capture filter did not trigger compat")
 	}
 
 	projection := []string{"id", "origin_kwd", "host_kwd", "raw_input_json", "content", "other_column", "score()", "row_id()"}
@@ -66,5 +67,36 @@ func TestMemoryOptionalColumnCompat(t *testing.T) {
 	}
 	if memoryHostFilterUnmatchable(map[string]interface{}{"memory_id": []string{"mem-1"}}, oldColumns) {
 		t.Fatal("non-host filters must not be treated as unmatchable")
+	}
+	captureFilter := map[string]interface{}{"capture_key": "deadbeef"}
+	if !memoryHostFilterUnmatchable(captureFilter, oldColumns) {
+		t.Fatal("capture_key filter on an old table without the column must match nothing")
+	}
+	withCapture := map[string]columnInfo{}
+	for name, info := range oldColumns {
+		withCapture[name] = info
+	}
+	withCapture["capture_key"] = columnInfo{Type: "varchar", Default: ""}
+	if memoryHostFilterUnmatchable(captureFilter, withCapture) {
+		t.Fatal("capture_key filter must remain active once the column exists")
+	}
+	for _, column := range memoryRowExtraColumns {
+		if column.Name == "capture_key" || column.Name == "payload_hash" {
+			if column.Type != "varchar" {
+				t.Fatalf("%s column type = %s, want varchar", column.Name, column.Type)
+			}
+		}
+	}
+	foundCapture, foundHash := false, false
+	for _, column := range memoryRowExtraColumns {
+		if column.Name == "capture_key" {
+			foundCapture = true
+		}
+		if column.Name == "payload_hash" {
+			foundHash = true
+		}
+	}
+	if !foundCapture || !foundHash {
+		t.Fatal("memoryRowExtraColumns missing capture weak-idempotency columns")
 	}
 }

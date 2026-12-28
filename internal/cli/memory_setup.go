@@ -24,7 +24,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	memorypkg "ragflow/internal/memory"
 	"ragflow/internal/permission"
@@ -50,21 +49,6 @@ type memorySetupResult struct {
 	BackgroundPreflight string                `json:"background_preflight,omitempty"`
 }
 
-func hasOtherCaptureHost(cfg *memorypkg.FileConfig, host string) bool {
-	if cfg == nil {
-		return false
-	}
-	for name, target := range cfg.Hosts {
-		if name == host {
-			continue
-		}
-		if target.Mode == memorypkg.ModeReadCapture {
-			return true
-		}
-	}
-	return false
-}
-
 func runMemorySetupCLI(args []string, explicitConfigPath string, hasExplicitConfig bool, stdout, stderr io.Writer, env MemoryCLIEnv) int {
 	var (
 		host            = memorypkg.HostCodex
@@ -78,7 +62,6 @@ func runMemorySetupCLI(args []string, explicitConfigPath string, hasExplicitConf
 		disable         bool
 		uninstall       bool
 		noHooks         bool
-		noScheduler     bool
 		enableRemind    = true
 		remindSet       bool
 	)
@@ -179,7 +162,7 @@ func runMemorySetupCLI(args []string, explicitConfigPath string, hasExplicitConf
 		case "--no-hooks":
 			noHooks = true
 		case "--no-scheduler":
-			noScheduler = true
+			continue
 		case "--no-remind":
 			enableRemind = false
 			remindSet = true
@@ -214,13 +197,7 @@ func runMemorySetupCLI(args []string, explicitConfigPath string, hasExplicitConf
 		fmt.Fprintf(stderr, "Error: %s\n", memorypkg.RedactDiagnostic(err.Error()))
 		return 2
 	}
-	store, storeErr := openMemoryQueueStore(env)
-	if storeErr != nil {
-		fmt.Fprintf(stderr, "Error: %s\n", memorypkg.RedactDiagnostic(storeErr.Error()))
-		return 2
-	}
 	result := &memorySetupResult{ConfigPath: configPath, Host: host}
-	scheduler := defaultMemoryScheduler(env)
 	hostConfig := hostConfigPath
 	if host == memorypkg.HostCodex && hostConfig == "" {
 		hostConfig, _ = resolveCodexHooksPath(env, "")
@@ -243,18 +220,13 @@ func runMemorySetupCLI(args []string, explicitConfigPath string, hasExplicitConf
 				_, _ = uninstallDSHPlugin(dshPluginDir)
 			}
 		}
-		if !hasOtherCaptureHost(cfg, host) {
-			_ = scheduler.Uninstall(env)
-		}
-		batches, _ := store.listBatchesLocked()
-		result.PreservedBatches = len(batches)
 		result.Action = "uninstalled"
 		result.HostConfigPath = hostConfig
 		if target, ok := memoryTarget(cfg, host, env); ok {
 			result.MemoryID = target.MemoryID
 			result.Mode = target.Mode
 		}
-		result.Scheduler = memoryCLISchedulerStatus(env)
+		result.Scheduler = memoryCLISchedulerStatus()
 		writeMemorySetupResult(stdout, outputFormat, result)
 		return 0
 	}
@@ -277,17 +249,12 @@ func runMemorySetupCLI(args []string, explicitConfigPath string, hasExplicitConf
 			fmt.Fprintf(stderr, "Error: %s\n", memorypkg.RedactDiagnostic(err.Error()))
 			return 1
 		}
-		frozen, _ := freezeAgentBatchesForHost(store, host, "capture_disabled", "capture disabled by setup", env.now())
-		if !hasOtherCaptureHost(cfg, host) {
-			_ = scheduler.Uninstall(env)
-		}
 		result.Action = "disabled"
 		result.MemoryID = existingTarget.MemoryID
 		result.Mode = existingTarget.Mode
 		result.ServerURL = memoryBaseURL(cfg, env)
 		result.UserID = firstNonEmpty(existingTarget.UserID, cfg.Identity)
-		result.FrozenBatches = frozen
-		result.Scheduler = memoryCLISchedulerStatus(env)
+		result.Scheduler = memoryCLISchedulerStatus()
 		writeMemorySetupResult(stdout, outputFormat, result)
 		return 0
 	}
@@ -396,15 +363,13 @@ func runMemorySetupCLI(args []string, explicitConfigPath string, hasExplicitConf
 		return 1
 	}
 
-	frozen := 0
 	if mode != memorypkg.ModeReadCapture {
-		frozen, _ = freezeAgentBatchesForHost(store, host, "capture_disabled", "mode changed to "+mode, env.now())
 		result.BackgroundPreflight = "skipped (capture disabled)"
 	} else if localMode {
 		result.BackgroundPreflight = "ok (local desktop discovery)"
 	} else {
 		if cfg.APIKey == "" {
-			result.BackgroundPreflight = "API key comes from the environment; configure api_key in trusted config or scheduler environment for background flush"
+			result.BackgroundPreflight = "API key comes from the environment; Desktop dispatches via its local spool"
 		} else {
 			result.BackgroundPreflight = "ok"
 		}
@@ -450,16 +415,6 @@ func runMemorySetupCLI(args []string, explicitConfigPath string, hasExplicitConf
 			result.HostConfigPath = ""
 		}
 	}
-	if mode == memorypkg.ModeReadCapture && !noScheduler {
-		if schedErr := scheduler.Install(cliPath, configPath, env); schedErr != nil {
-			fmt.Fprintf(stderr, "Warning: scheduler install incomplete: %s\n", memorypkg.RedactDiagnostic(schedErr.Error()))
-		}
-	} else if noScheduler && mode == memorypkg.ModeReadCapture {
-		// Keep an existing scheduler intact when another host still needs it.
-		if !hasOtherCaptureHost(cfg, host) {
-			_ = scheduler.Uninstall(env)
-		}
-	}
 	result.Action = "configured"
 	result.ServerURL = baseURL
 	result.UserID = meID
@@ -467,8 +422,7 @@ func runMemorySetupCLI(args []string, explicitConfigPath string, hasExplicitConf
 	result.Mode = mode
 	result.CaptureEnabled = mode == memorypkg.ModeReadCapture
 	result.RemindEnabled = remind
-	result.FrozenBatches = frozen
-	result.Scheduler = memoryCLISchedulerStatus(env)
+	result.Scheduler = memoryCLISchedulerStatus()
 	writeMemorySetupResult(stdout, outputFormat, result)
 	return 0
 }
@@ -515,32 +469,6 @@ func writeMemorySetupResult(stdout io.Writer, format string, result *memorySetup
 	if result.BackgroundPreflight != "" {
 		fmt.Fprintf(stdout, "  background preflight: %s\n", result.BackgroundPreflight)
 	}
-}
-
-func freezeAgentBatchesForHost(store *agentQueueStore, host, reason, message string, now time.Time) (int, error) {
-	count := 0
-	err := store.withLockNoSave(func() error {
-		batches, err := store.listBatchesLocked()
-		if err != nil {
-			return err
-		}
-		for _, batch := range batches {
-			if batch.Host != host || (batch.State != agentBatchPending && batch.State != agentBatchRetry) {
-				continue
-			}
-			if err := store.markBatchLocked(batch.BatchID, func(b *agentSealedBatch) {
-				b.State = agentBatchFrozen
-				b.Reason = reason
-				b.LastError = memorypkg.RedactDiagnostic(message)
-				b.NextRetryAt = ""
-			}); err != nil {
-				return err
-			}
-			count++
-		}
-		return nil
-	})
-	return count, err
 }
 
 func doMemoryLocalHTTP(env MemoryCLIEnv, method, endpoint, controlToken string, body []byte) (json.RawMessage, error) {

@@ -389,7 +389,7 @@ func (d *MemoryTaskDAO) Complete(ctx context.Context, db *gorm.DB, task *entity.
 		return false, errors.New("memory task: database, task and lease owner are required")
 	}
 	from := entity.MemoryTaskStateStored
-	if task.Kind == entity.MemoryTaskKindConsolidate {
+	if task.Kind == entity.MemoryTaskKindConsolidate || task.Kind == entity.MemoryTaskKindVectorize {
 		from = entity.MemoryTaskStatePending
 	}
 	var completed bool
@@ -418,7 +418,7 @@ func (d *MemoryTaskDAO) ListDue(ctx context.Context, db *gorm.DB, now time.Time,
 	}
 
 	var tasks []*entity.MemoryTask
-	err := db.WithContext(ctx).Select("task_id", "memory_id", "state", "source_id").
+	err := db.WithContext(ctx).Select("task_id", "memory_id", "kind", "state", "source_id").
 		Where("state IN ?", activeMemoryTaskStates).
 		Where("next_retry_at IS NULL OR next_retry_at <= ?", now).
 		Where("lease_expires_at IS NULL OR lease_expires_at <= ?", now).

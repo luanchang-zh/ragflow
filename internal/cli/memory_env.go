@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -44,9 +43,6 @@ type MemoryCLIEnv struct {
 	Now           func() time.Time
 	Stdin         io.Reader
 	Executable    func() (string, error)
-	RunCommand    func(name string, args ...string) error
-	WakeScheduler func() error
-	Scheduler     memoryScheduler
 }
 
 func defaultMemoryCLIEnv() MemoryCLIEnv {
@@ -304,23 +300,4 @@ func atomicWritePrivateFile(dir, path string, data []byte) error {
 	}
 	cleanup = false
 	return nil
-}
-
-func removeIfExists(path string) error {
-	err := os.Remove(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	return err
-}
-
-func memoryCLISchedulerStatus(env MemoryCLIEnv) memorySchedulerStatus {
-	return defaultMemoryScheduler(env).Status(env)
-}
-
-func memoryCLIWake(env MemoryCLIEnv) error {
-	if env.WakeScheduler != nil {
-		return env.WakeScheduler()
-	}
-	return defaultMemoryScheduler(env).Wake(env)
 }

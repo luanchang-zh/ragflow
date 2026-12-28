@@ -170,7 +170,6 @@ func openAgentIntegrationMySQL(t *testing.T, dsn string) *gorm.DB {
 	if err := db.AutoMigrate(
 		&entity.User{}, &entity.UserTenant{},
 		&entity.Memory{}, &entity.Task{}, &entity.MemoryTask{}, &entity.MemoryConsolidation{},
-		&entity.MemoryCaptureOperation{}, &entity.MemoryRawSource{},
 		&entity.TenantModelProvider{}, &entity.TenantModelInstance{}, &entity.TenantModel{},
 	); err != nil {
 		t.Fatalf("migrate integration schema: %v", err)
@@ -284,10 +283,11 @@ func runMemoryEngineFixture(t *testing.T, ctx context.Context, dsn, engineName s
 	if memoryStringParam(rawRow["origin"]) != "hook" {
 		t.Fatalf("raw origin = %q", memoryStringParam(rawRow["origin"]))
 	}
-	var rawTaskCount int64
-	db.Model(&entity.MemoryTask{}).Where("memory_id = ?", rawMemoryID).Count(&rawTaskCount)
-	if rawTaskCount != 0 {
-		t.Fatalf("Raw-only capture created %d facts task(s)", rawTaskCount)
+	var rawVectorCount, rawExtractCount int64
+	db.Model(&entity.MemoryTask{}).Where("memory_id = ? AND kind = ?", rawMemoryID, entity.MemoryTaskKindVectorize).Count(&rawVectorCount)
+	db.Model(&entity.MemoryTask{}).Where("memory_id = ? AND kind = ?", rawMemoryID, entity.MemoryTaskKindExtract).Count(&rawExtractCount)
+	if rawVectorCount != 1 || rawExtractCount != 0 {
+		t.Fatalf("Raw-only capture tasks vector=%d extract=%d, want one vectorize and no Facts task", rawVectorCount, rawExtractCount)
 	}
 
 	_, agentErr = svc.SaveMemoryCapture(authCtx, factsMemoryID, request)
@@ -295,7 +295,7 @@ func runMemoryEngineFixture(t *testing.T, ctx context.Context, dsn, engineName s
 		t.Fatalf("SaveMemoryCapture facts: %+v", agentErr)
 	}
 	var factsTask entity.MemoryTask
-	if err := db.Where("memory_id = ?", factsMemoryID).Take(&factsTask).Error; err != nil {
+	if err := db.Where("memory_id = ? AND kind = ?", factsMemoryID, entity.MemoryTaskKindExtract).Take(&factsTask).Error; err != nil {
 		t.Fatalf("facts task missing: %v", err)
 	}
 	if factsTask.State != entity.MemoryTaskStatePending || factsTask.Input["raw_source"] != true {
@@ -345,15 +345,16 @@ func runMemoryEngineFixture(t *testing.T, ctx context.Context, dsn, engineName s
 	}
 
 	// Asynchronous vector backfill fills the existing document in place.
-	if err := svc.ReconcileRawVectors(ctx, 10); err != nil {
-		t.Fatalf("ReconcileRawVectors: %v", err)
+	var rawVectorTask entity.MemoryTask
+	if err := db.Where("memory_id = ? AND source_id = ? AND kind = ?", rawMemoryID, rawID, entity.MemoryTaskKindVectorize).Take(&rawVectorTask).Error; err != nil {
+		t.Fatalf("raw vectorize task missing: %v", err)
 	}
-	var rawSource entity.MemoryRawSource
-	if err := db.Where("id = ?", rawDocID).Take(&rawSource).Error; err != nil {
-		t.Fatal(err)
+	if disposition, runErr := msgSvc.HandleSaveToMemoryTask(authCtx, rawVectorTask.TaskID, "worker-vector-engine"); runErr != nil || disposition != MemoryTaskAcknowledge {
+		t.Fatalf("vectorize task: disposition=%v err=%v", disposition, runErr)
 	}
-	if !rawSource.VectorReady {
-		t.Fatalf("raw source after vector reconciliation = %+v", rawSource)
+	var completedVectorTask entity.MemoryTask
+	if err := db.Where("task_id = ?", rawVectorTask.TaskID).Take(&completedVectorTask).Error; err != nil || completedVectorTask.State != entity.MemoryTaskStateCompleted {
+		t.Fatalf("completed vectorize task = %+v err=%v", completedVectorTask, err)
 	}
 	if *embedCalls == 0 {
 		t.Fatal("embedding server was never called")
@@ -383,7 +384,7 @@ func runMemoryEngineFixture(t *testing.T, ctx context.Context, dsn, engineName s
 	}
 	factsRawID, _ := parseMemoryRecordID(withdrawReceipt.ID)
 	var withdrawTask entity.MemoryTask
-	if err := db.Where("memory_id = ? AND source_id = ?", factsMemoryID, factsRawID).Take(&withdrawTask).Error; err != nil {
+	if err := db.Where("memory_id = ? AND source_id = ? AND kind = ?", factsMemoryID, factsRawID, entity.MemoryTaskKindExtract).Take(&withdrawTask).Error; err != nil {
 		t.Fatalf("withdraw task missing: %v", err)
 	}
 	if err := svc.ForgetMessage(authCtx, factsMemoryID, factsRawID); err != nil {
@@ -409,11 +410,12 @@ func runMemoryEngineFixture(t *testing.T, ctx context.Context, dsn, engineName s
 	if failed.State != entity.MemoryTaskStateFailed {
 		t.Fatalf("withdrawn task state = %s (%s)", failed.State, failed.LastError)
 	}
-	var sourceFacts entity.MemoryRawSource
-	if err := db.Where("id = ?", memoryRawSourceID(factsMemoryID, factsRawID)).Take(&sourceFacts).Error; err != nil {
-		t.Fatal(err)
+	forgottenRow, err := docEngine.GetChunk(ctx, indexName, memoryRawSourceID(factsMemoryID, factsRawID), []string{factsMemoryID})
+	if err != nil {
+		t.Fatalf("read forgotten raw document: %v", err)
 	}
-	if sourceFacts.Version != 2 || !sourceFacts.Forgotten || sourceFacts.Visible {
-		t.Fatalf("withdrawn facts source = %+v", sourceFacts)
+	forgottenDoc, _ := forgottenRow.(map[string]interface{})
+	if strings.TrimSpace(memoryStringParam(forgottenDoc["forget_at"])) == "" || memoryRecordVisible(forgottenDoc) {
+		t.Fatalf("forgotten raw document visibility = %+v", forgottenDoc)
 	}
 }

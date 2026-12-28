@@ -16,45 +16,59 @@
 
 package migration
 
-import (
-	"testing"
+import "testing"
 
-	"ragflow/internal/entity"
-)
-
-func TestAddMemoryCaptureSchema(t *testing.T) {
+func TestMemoryCaptureSchemaVersionIsNoopAndPreservesLegacyData(t *testing.T) {
+	if appDatabaseVersion < 31 {
+		t.Fatalf("application database version = %d, want monotonic version 31", appDatabaseVersion)
+	}
 	db := openSchemaMigrationDB(t)
 	m := db.Migrator()
-	operation := &entity.MemoryCaptureOperation{}
-	source := &entity.MemoryRawSource{}
 	apply := func() {
 		t.Helper()
 		if err := addMemoryCaptureSchema(t.Context(), db); err != nil {
 			t.Fatal(err)
 		}
-		for _, table := range []any{operation, source} {
-			if !m.HasTable(table) || !m.HasIndex(table, "MemoryID") {
-				t.Fatalf("missing table or memory index for %T", table)
-			}
-		}
-		if !m.HasIndex(operation, "idx_memory_capture_due") {
-			t.Fatal("missing capture retry index")
-		}
-	}
-	apply()
-	if err := db.Create(&entity.MemoryCaptureOperation{ID: "existing"}).Error; err != nil {
-		t.Fatal(err)
-	}
-	// Simulate an interruption after creating the first table.
-	if err := m.DropTable(source); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.DropIndex(operation, "idx_memory_capture_due"); err != nil {
-		t.Fatal(err)
 	}
 	apply()
 	apply()
-	if err := db.Where("id = ?", "existing").Take(operation).Error; err != nil {
-		t.Fatalf("existing capture operation was lost: %v", err)
+	if m.HasTable("memory_capture_operation") || m.HasTable("memory_raw_source") {
+		t.Fatal("migration 31 must not create the removed capture tables on a fresh database")
+	}
+	// Simulate an already-migrated deployment that still has the old tables:
+	// the no-op migration must keep the version boundary and preserve rows.
+	if err := db.Exec(`CREATE TABLE memory_capture_operation (id varchar(64) primary key, state varchar(16))`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE TABLE memory_raw_source (id varchar(64) primary key, visible integer)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO memory_capture_operation (id, state) VALUES ('legacy-op', 'saved')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO memory_raw_source (id, visible) VALUES ('legacy-source', 1)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	apply()
+	var opCount, sourceCount int64
+	if err := db.Table("memory_capture_operation").Where("id = ?", "legacy-op").Count(&opCount).Error; err != nil || opCount != 1 {
+		t.Fatalf("legacy capture operation rows = %d, err %v", opCount, err)
+	}
+	if err := db.Table("memory_raw_source").Where("id = ?", "legacy-source").Count(&sourceCount).Error; err != nil || sourceCount != 1 {
+		t.Fatalf("legacy raw source rows = %d, err %v", sourceCount, err)
+	}
+}
+
+func TestFreshMigrationOmitsCaptureTables(t *testing.T) {
+	db := openMigrationTestDB(t)
+	if err := Migrate(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	latest, initialized, err := readVersion(t.Context(), db)
+	if err != nil || !initialized || latest != appDatabaseVersion {
+		t.Fatalf("version = %d initialized=%v err=%v, want %d/true", latest, initialized, err, appDatabaseVersion)
+	}
+	if db.Migrator().HasTable("memory_capture_operation") || db.Migrator().HasTable("memory_raw_source") {
+		t.Fatal("fresh migration created removed capture tables")
 	}
 }

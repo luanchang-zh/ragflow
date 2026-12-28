@@ -360,8 +360,8 @@ func ValidateTurn(t Turn, index int) *Error {
 			return InvalidArgument(prefix + ": agent_response is required unless turn_status is interrupted")
 		}
 	case TurnStatusInterrupted:
-		if len(t.Execution) == 0 {
-			return InvalidArgument(prefix + ": interrupted turn requires at least one execution record")
+		if strings.TrimSpace(t.AgentResponse) == "" && len(t.Execution) == 0 {
+			return InvalidArgument(prefix + ": interrupted turn requires a public partial response or at least one execution record")
 		}
 	default:
 		return InvalidArgument(fmt.Sprintf("%s: unsupported turn_status %q", prefix, t.TurnStatus))

@@ -34,10 +34,13 @@ const (
 // Memory task kinds. Extraction turns one conversation into rows (preparing -> pending ->
 // extracted -> stored -> completed); consolidation folds stored rows into
 // observations (pending -> completed) and runs on its own durable task because
-// it is not tied to a single source message.
+// it is not tied to a single source message. Vectorization embeds one stored
+// Raw document asynchronously (pending -> completed) and is independent of
+// Facts extraction.
 const (
 	MemoryTaskKindExtract     = "extract"
 	MemoryTaskKindConsolidate = "consolidate"
+	MemoryTaskKindVectorize   = "vectorize"
 )
 
 // MemoryTask stores the authoritative execution state for an asynchronous

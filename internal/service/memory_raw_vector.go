@@ -22,13 +22,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 
 	"ragflow/internal/common"
-	"ragflow/internal/engine"
+	"ragflow/internal/dao"
 	"ragflow/internal/entity"
 	"ragflow/internal/entity/models"
 	"ragflow/internal/permission"
@@ -82,101 +80,123 @@ func (s *MemoryService) resolveRawVectorSize(ctx context.Context, mem *entity.Me
 	return size, nil
 }
 
-// ReconcileRawVectors fills captured Raw vectors in place after the Raw row is
-// durable. It never replaces the original document, so ES/OpenSearch partial
-// updates and Infinity in-place column updates preserve the raw text.
-func (s *MemoryService) ReconcileRawVectors(ctx context.Context, limit int) error {
-	if s == nil || s.db == nil || s.docEngine == nil {
+// resumeVectorizeTask executes the independent Raw embedding task state
+// machine (pending -> completed). It never creates or extracts Facts and never
+// rewrites the Raw body; failures are retried by the shared memory task lease
+// machinery with bounded attempts.
+func (s *MemoryMessageService) resumeVectorizeTask(ctx context.Context, task *entity.MemoryTask, leaseOwner string) error {
+	switch task.State {
+	case entity.MemoryTaskStateCompleted, entity.MemoryTaskStateFailed:
 		return nil
+	case entity.MemoryTaskStatePending:
+		return s.vectorizeRawTask(ctx, task, leaseOwner)
+	default:
+		return fmt.Errorf("%w: vectorize task %s has state %q", errPermanentMemoryTask, task.TaskID, task.State)
 	}
-	if !s.db.Migrator().HasTable(&entity.MemoryRawSource{}) {
-		return nil
-	}
-	if limit <= 0 {
-		limit = 10
-	}
-	var sources []entity.MemoryRawSource
-	now := memoryNow()
-	if err := s.db.WithContext(ctx).
-		Where("vector_ready = ? AND visible = ? AND forgotten = ? AND (next_vector_retry_at IS NULL OR next_vector_retry_at <= ?)", false, true, false, now).
-		Limit(limit).Find(&sources).Error; err != nil {
-		return err
-	}
-	var allErr error
-	for _, source := range sources {
-		if ctx.Err() != nil {
-			return errors.Join(allErr, ctx.Err())
-		}
-		err := s.reconcileOneRawVector(ctx, &source)
-		if err != nil {
-			retry := now.Add(30 * time.Second)
-			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			updateErr := s.db.WithContext(writeCtx).Model(&entity.MemoryRawSource{}).
-				Where("id = ? AND vector_ready = ?", source.ID, false).Update("next_vector_retry_at", retry).Error
-			cancel()
-			allErr = errors.Join(allErr, fmt.Errorf("Raw vector reconciliation: %w", err), updateErr)
-		}
-	}
-	return allErr
 }
 
-// reconcileOneRawVector resolves the model and embeds outside any held
-// database transaction; the final comparison/update re-checks source visibility
-// and version so a withdrawn source can never be restored by a stale task.
-func (s *MemoryService) reconcileOneRawVector(ctx context.Context, source *entity.MemoryRawSource) error {
-	var current entity.MemoryRawSource
-	if err := s.db.WithContext(ctx).Where("id = ?", source.ID).Take(&current).Error; err != nil {
-		return err
+func (s *MemoryMessageService) vectorizeRawTask(ctx context.Context, task *entity.MemoryTask, leaseOwner string) error {
+	if s == nil || s.memories == nil || s.memories.db == nil || s.memories.docEngine == nil {
+		return errors.New("memory: vectorize storage is not initialized")
 	}
-	if current.VectorReady || !current.Visible || current.Forgotten {
-		return nil
-	}
-	var mem entity.Memory
-	if err := s.db.WithContext(ctx).Where("id = ?", current.MemoryID).Take(&mem).Error; err != nil {
-		return err
-	}
-	row, err := s.docEngine.GetChunk(ctx, MemoryIndexName(mem.TenantID), current.ID, []string{mem.ID})
+	mem, err := s.memories.getMemoryConfig(ctx, task.MemoryID)
 	if err != nil {
-		return err
+		return classifyMemoryTaskDependencyError(err)
 	}
-	doc, ok := row.(map[string]any)
-	if !ok || !memoryRecordVisible(doc) {
-		return errors.New("Raw source is not readable")
+	ctx = permission.WithIdentity(ctx, mem.Memory.UserID, mem.Memory.TenantID)
+	ctx = permission.WithTenantID(ctx, mem.Memory.TenantID)
+	row, err := s.memories.getMemoryDocument(ctx, mem.TenantID, mem.ID, task.SourceID)
+	if err != nil {
+		return fmt.Errorf("memory: load raw source for vectorize: %w", err)
+	}
+	if !visibleRawDocument(row) {
+		return fmt.Errorf("%w: Raw source is hidden, forgotten, or missing", errPermanentMemoryTask)
 	}
 	var stored storedRawCapture
-	if err := json.Unmarshal([]byte(memoryStringParam(doc["raw_input_json"])), &stored); err != nil {
-		return fmt.Errorf("decode stored raw input: %w", err)
+	rawInput := strings.TrimSpace(memoryStringParam(row["raw_input_json"]))
+	if rawInput == "" {
+		return fmt.Errorf("%w: Raw source has no stored input", errPermanentMemoryTask)
+	}
+	if err := json.Unmarshal([]byte(rawInput), &stored); err != nil {
+		return fmt.Errorf("%w: decode stored raw input: %v", errPermanentMemoryTask, err)
 	}
 	size := stored.VectorSize
 	if size <= 0 {
-		return errors.New("missing stored raw vector size")
+		size = int(memoryFloatParam(task.Input["vector_size"], 0))
 	}
-	modelCtx := permission.WithIdentity(ctx, mem.UserID, mem.TenantID)
-	embeddingModel, err := NewModelFactory().NewEmbeddingModel(modelCtx, mem.EmbdID)
+	if size <= 0 {
+		size, err = s.memories.resolveRawVectorSize(ctx, &mem.Memory)
+		if err != nil {
+			return classifyMemoryTaskDependencyError(err)
+		}
+	}
+	content := memoryStringParam(row["content"])
+	if strings.TrimSpace(content) == "" && len(stored.MemoryMessage.turns()) > 0 {
+		content = renderTranscript(stored.MemoryMessage.turns())
+	}
+	if strings.TrimSpace(content) == "" {
+		return fmt.Errorf("%w: Raw source content is empty", errPermanentMemoryTask)
+	}
+	vector, err := s.embedRawContent(ctx, mem, content, size)
 	if err != nil {
-		return fmt.Errorf("resolve embedding model: %w", err)
+		return classifyMemoryTaskDependencyError(err)
 	}
-	vectors, err := embeddingModel.Embed(modelCtx, models.EmbedRequest{Texts: []string{memoryStringParam(doc["content"])}}, &models.EmbeddingConfig{Dimension: size}, nil)
+	// Re-check the document immediately before writing the vector so a hidden,
+	// forgotten, or deleted Raw is never restored by a stale task.
+	current, err := s.memories.getMemoryDocument(ctx, mem.TenantID, mem.ID, task.SourceID)
 	if err != nil {
-		return fmt.Errorf("embed raw memory: %w", err)
+		return fmt.Errorf("memory: recheck raw source before vector update: %w", err)
 	}
-	if len(vectors) != 1 || len(vectors[0].Embedding) != size {
-		return fmt.Errorf("expected one raw embedding of dimension %d", size)
+	if !visibleRawDocument(current) {
+		return fmt.Errorf("%w: Raw source was withdrawn before vector update", errPermanentMemoryTask)
 	}
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var locked entity.MemoryRawSource
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", current.ID).Take(&locked).Error; err != nil {
-			return err
+	docID := memoryRawSourceID(mem.ID, task.SourceID)
+	if err := s.memories.docEngine.UpdateChunks(ctx,
+		map[string]any{"id": docID},
+		map[string]any{common.VectorColumnName(size): vector},
+		MemoryIndexName(mem.TenantID), mem.ID); err != nil {
+		if isMessageDocumentNotFound(err) {
+			return fmt.Errorf("%w: Raw source disappeared before vector update", errPermanentMemoryTask)
 		}
-		if locked.VectorReady || !locked.Visible || locked.Forgotten || locked.Version != current.Version {
-			return nil
+		return fmt.Errorf("memory: update raw vector: %w", err)
+	}
+	return s.withOwnedMemoryWork(ctx, task, leaseOwner, func(tx *gorm.DB, memory *entity.Memory, _ *entity.MemoryTask) (string, error) {
+		ok, completeErr := s.memoryTaskDAO.Complete(ctx, tx, task, leaseOwner, "Raw vector generated.", memoryNow())
+		if completeErr != nil {
+			return "", completeErr
 		}
-		if err := s.docEngine.UpdateChunks(ctx, map[string]any{"id": locked.ID}, map[string]any{common.VectorColumnName(size): vectors[0].Embedding}, MemoryIndexName(mem.TenantID), mem.ID); err != nil {
-			return err
+		if !ok {
+			return "", dao.ErrMemoryTaskLeaseLost
 		}
-		return tx.Model(&locked).Updates(map[string]any{"vector_ready": true, "next_vector_retry_at": nil}).Error
+		return "", nil
 	})
 }
 
-// rawVectorSupported keeps the engine capability check in one place.
-func rawVectorSupported(e engine.DocEngine) bool { return supportsModelIndependentRaw(e) }
+func (s *MemoryMessageService) embedRawContent(ctx context.Context, mem *CreateMemoryResponse, content string, size int) ([]float64, error) {
+	var vector []float64
+	err := dao.InvokeWithGroupFailover(ctx, s.db, mem.TenantID, entity.ModelTypeEmbedding, mem.EmbdID,
+		func(ctx context.Context) (*models.EmbeddingModel, error) {
+			return NewModelFactory().NewEmbeddingModel(permission.WithTenantID(ctx, mem.TenantID), mem.EmbdID)
+		}, nil,
+		func(ctx context.Context, embeddingModel *models.EmbeddingModel) error {
+			if err := memoryTaskContextError(ctx); err != nil {
+				return err
+			}
+			vectors, embedErr := embeddingModel.Embed(ctx, models.EmbedRequest{Texts: []string{content}}, &models.EmbeddingConfig{Dimension: size}, nil)
+			if embedErr != nil {
+				return fmt.Errorf("embed raw memory: %w", embedErr)
+			}
+			if len(vectors) != 1 || len(vectors[0].Embedding) != size {
+				return fmt.Errorf("expected one raw embedding of dimension %d", size)
+			}
+			vector = vectors[0].Embedding
+			return nil
+		}, func(m *models.EmbeddingModel) string { return m.ModelID }, AuxChatFailoverCanRetry)
+	if err != nil {
+		return nil, err
+	}
+	if len(vector) != size {
+		return nil, fmt.Errorf("expected one raw embedding of dimension %d", size)
+	}
+	return vector, nil
+}

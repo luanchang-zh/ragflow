@@ -1,8 +1,8 @@
 # Memory capture and read-only recall
 
 Memory records conversations captured automatically by a host
-hook (Codex, DeepSeek Harness/DSH, WorkBuddy), stores the sanitized structured
-turn as a Raw record, and lets an agent recall Raw, Fact and Observation records
+hook (Codex, DeepSeek Harness/DSH, WorkBuddy), stores each batch of sanitized
+turns as one Raw record, and lets an agent recall Raw, Fact and Observation records
 through HTTP, the read-only Memory MCP tool group, or the CLI.
 
 The desktop app contains a complete in-process RAGFlow (SQLite metadata,
@@ -19,7 +19,7 @@ yet; only the three existing abilities below are exposed.
 ## Desktop local mode and trusted bindings
 
 The desktop target selection is stored in one trusted local file shared by the
-Hook queue, the CLI and Desktop management (0600):
+Hook spool, the CLI and Desktop management (0600):
 
 ```
 <UserConfigDir>/ragflow/agent-memory/config.json
@@ -29,6 +29,7 @@ Hook queue, the CLI and Desktop management (0600):
 {
   "version": 1,
   "default_host": "codex",
+  "identity": "local-owner",
   "local_instance_id": "instance-...",
   "hosts": {
     "codex": {"memory_id": "mem-1", "mode": "read_capture", "agent_id": "codex", "user_id": "local-owner"},
@@ -47,8 +48,8 @@ identity.
 | Mode | MCP/CLI recall | Automatic capture |
 | --- | --- | --- |
 | `read_capture` | by read permission | queue + upload when write permission exists |
-| `read_only` | by read permission | off; existing unconfirmed batches stay frozen |
-| `disabled` | off | off; existing unconfirmed batches stay frozen |
+| `read_only` | by read permission | off, pending delivery is rejected |
+| `disabled` | off | off, pending delivery is rejected |
 
 No directory binding exists. A missing target never falls back to another
 memory. The model cannot choose the memory: tool/CLI arguments expose no
@@ -77,13 +78,10 @@ A running desktop API process writes a 0600 discovery record:
 }
 ```
 
-The file is rewritten on every start; graceful shutdown removes it only when it
-still names the same instance. The CLI re-reads it on every command and the
-flush command re-discovers on every attempt, so a restarted desktop with a new
-port is found again while an old port is never treated as identity. A queued
-batch that names one `local_instance_id` is never uploaded to a different
-desktop instance; if the desktop is closed the batch stays retryable until the
-same instance is discovered again.
+Desktop publishes discovery data at startup and removes its own entry on
+graceful shutdown. Read commands discover the current port. The spool consumer
+uses the running Desktop API listener and checks the captured instance ID
+before sending. Local batches stay bound to the same instance across restarts.
 
 The desktop control credential protects management/configuration routes; Agent
 MCP session credentials never authorize those routes. Loopback alone and the
@@ -162,54 +160,33 @@ tools. Ordinary `POST /api/v1/mcp` is unchanged.
 - Fields: `idempotency_key`, `host`, `user_id`, `agent_id`, `session_id`,
   `messages[]`.
 - Each turn has `user_input`, `agent_response`, `conversation_at`, optional
-  sanitized `execution[]`, `attachments[]`, `execution_omitted`, `turn_status`.
+  sanitized `progress[]`, `execution[]`, `attachments[]`, `execution_omitted`, `turn_status`.
 - Success returns `{id, type:"raw", origin:"hook", status:"saved",
   deduplicated}`.
 
-Write path ordering:
+Each request carries 1–100 turns. The server checks write permission and
+the authenticated user, redacts the turns again and resolves the embedding
+dimension from model metadata. An offline embedding endpoint does not prevent
+capture if the dimension is known.
 
-1. SQL reservation `memory_capture_operation` (idempotency key hashed with
-   tenant, memory and authenticated principal; payload hash; no text stored).
-   The server re-redacts every turn before hashing/persisting and rejects a
-   `user_id` that differs from the authenticated principal.
-2. Raw document is persisted in the document engine (`raw_input_json` carries
-   the structured message, original time offset and resolved vector dimension;
-   the vector is omitted until asynchronous fill).
-3. SQL `memory_raw_source` (visible, version 1, vector_ready=false) and the
-   `memory_capture_operation` `saved` state are committed together.
-4. If Facts is enabled for the memory, a pending `memory_task` is created with
-   `raw_source=true` and `source_version=1`; no model is called on the request
-   path.
-5. Same key + same payload returns the same Raw ID (`deduplicated=true`); same
-   key + different payload returns `IDEMPOTENCY_CONFLICT`.
-
-Visibility changes (disable/restore/forget) update the current
-`memory_raw_source.visible`/`forgotten` state and increment `version`.
-Extraction tasks pin the version and fail closed when the source is withdrawn
-or superseded. Message detail readback checks the current source state.
-
-Raw IDs use the shared kvrocks auto-increment generator. Infinity keeps the
-integer types of `message_id` and `source_id` and adds `origin_kwd`,
-`host_kwd` and `raw_input_json` to the message mapping.
-
-Migration 31 creates two tables. Both include the standard creation and
-update timestamps in addition to the fields below.
-
-| Table | Fields | Responsibility |
+| Storage | Fields | Purpose |
 | --- | --- | --- |
-| `memory_capture_operation` | id, memory_id, payload_hash, raw_id, state, next_check_at | Reserve a Raw ID, detect conflicting retries and resume incomplete saves. |
-| `memory_raw_source` | id, memory_id, raw_id, version, visible, forgotten, vector_ready, next_vector_retry_at | Check source validity and schedule vector retries. |
+| Raw document | `memory_id`, `message_id`, `origin`, `host`, `content`, `raw_input_json` | Keep the transcript, structured turns, timestamps and vector dimension together. Infinity maps origin and host to keyword columns. |
+| Raw document | `capture_key`, `payload_hash` | Scope the key by tenant, Memory and principal, then compare sanitized payloads on retry. |
+| Raw document | `status`, `forget_at` | Apply existing disable, restore and forget rules. |
+| Existing `memory_task` | `kind`, `source_id`, `input`, `state` | Reference the Raw ID and carry attribution without copying the dialogue into SQL. |
 
-The reservation key still includes tenant and principal identity. The task
-reads the host from the message. Vector recovery reads the dimension from
-the structured Raw input.
+After confirming that the document is readable, the server schedules a
+`vectorize` job and, when Facts is enabled, an independent `extract` job.
+Each uses the existing task retry mechanism and checks source visibility.
+A vector failure leaves Raw readable and does not block extraction.
+Migration 31 reserves the database version without creating tables or
+changing existing data.
 
-Asynchronous embedding (`ReconcileRawVectors`, called by the existing memory
-reconciler) fills the vector column in place and marks `vector_ready`; an
-unavailable embedding endpoint leaves Raw readable and schedules retry. Known
-builtin embedding models (`BAAI/bge-small-en-v1.5` 384, `BAAI/bge-m3` and
-`Qwen/Qwen3-Embedding-0.6B` 1024) provide their configured dimension in desktop
-local mode so Raw capture works offline while vector backfill retries.
+Deduplication is best effort. A matching key and payload reuse the visible
+Raw ID and repair missing jobs. A conflicting payload is rejected. Lookup
+errors are retryable. Concurrent requests, index refresh delays and replay
+after physical deletion can still create duplicates.
 
 ## How a captured turn becomes Facts input
 
@@ -333,7 +310,7 @@ The desktop build uses `ragflow-desktop-cli`. Read commands accept no
 `--config`, `--scope`, `--memory-id` or `--host`, ignore shell config/host
 environment overrides, and resolve the current shared trusted selection from
 `default_host` (or the unique memory shared by multiple readable hosts) without
-consulting the Hook queue, so a target switch takes effect immediately. When
+consulting the Hook spool, so a target switch takes effect immediately. When
 readable hosts point at different memories and no `default_host` is selected,
 recall fails closed. They discover the running local desktop instance and
 require the discovered stable `instance_id` to equal the config's
@@ -344,75 +321,62 @@ legacy explicit remote config exists, read commands fail with
 `DESKTOP_UNAVAILABLE` (exit 1). `search-facts` selects Facts and Observations.
 `search-messages` selects Raw messages.
 
-## Hook queue, flush and instance binding
+## Local turn spool and Desktop delivery
 
 ```bash
 ragflow-cli memory hook --host codex|dsh|workbuddy [--config PATH] < event.json
-ragflow-cli memory flush [--batch ID] [--output json|text] [--config PATH]
+ragflow-cli memory status
+ragflow-cli memory queue list
+ragflow-cli memory queue retry BATCH_ID
+ragflow-cli memory queue discard BATCH_ID --yes
 ```
 
-The Hook is strictly local and never performs network I/O; it redacts before
-truncating and persists only sanitized turns. It keeps queueing when Desktop is
-closed. Defaults: 5 turns, 32000 code points, 5 idle minutes, session end; target
-switch seals completed old-memory turns and keeps unfinished old turns bound to
-the old memory. Events without an explicit turn id are only attributed while the
-host+session has a single memory buffer: after a target switch, late/replayed
-no-id Stop or tool events are ignored instead of being written into the new
-library, while explicit turn ids keep routing to their bound turn and normal
-single-library no-id hosts keep capturing. Capacity 256 MiB; incomplete
-temporary turns expire after 24h while completed/interrupted turns are promoted
-to ready; batches over 1 MiB are quarantined with diagnostics.
+The CLI captures locally even when Desktop is closed. A prompt snapshot
+pins the destination and expires after 24 hours. A valid completion or
+interruption publishes one sanitized turn file. A completion without a turn
+ID must match a single open snapshot. Ambiguous or incomplete turns are
+skipped. The default spool capacity is 256 MiB. A full spool can lose new turns.
 
-Flush seals idle-ready turns and submits batches:
+Desktop scans on startup and every five seconds. It groups turns by instance,
+identity, Memory, host, agent, user and session. The default triggers are five
+turns, 32,000 Unicode code points, five idle minutes or a session end.
+Seven short turns normally produce one five-turn Raw and a two-turn tail
+that waits for a trigger. Switching Memory leaves existing turns bound to
+the captured target.
 
-- Default discovery finds the current local desktop instance dynamically;
-  no server URL or API key is needed. A batch freezes memory/host/agent/session,
-  capture-time principal, stable instance id and idempotency key; the temporary
-  port is not frozen. An identity change before sealing is therefore detected
-  as `identity_changed` rather than silently uploaded as the new identity.
-- Desktop closed or missing/different `instance_id`: batch stays retryable
-  without incrementing an upload attempt and is retried only once the same
-  stable instance is discovered on its new port.
-- Unreachable/receipt-timeout: keeps the batch retryable; an unconfirmed
-  submission is retried with the same frozen key and quarantined after 3
-  attempts with the file preserved.
-- Auth/identity/mode failures freeze the batch; `queue retry` marks it pending
-  again and `queue discard --yes` removes local data. Uninstall preserves queue
-  files.
-- Reminder output is one-shot on first prompt and after compaction, naming
-  `memory_search_facts`, `memory_search_messages` and `memory_read_record`.
+The consumer splits batches to fit the encoded request limit. For an oversized
+single turn it drops progress, then older execution items. If the complete
+question and answer still cannot fit, it skips the turn. It saves the ordered
+members, trimming decisions and key in a manifest before posting to the local
+Raw API. Retries use that same request even after batching settings change.
 
-Management commands: `status`, `queue list|retry|discard` (no `add`).
-Linux scheduling writes user units (`ragflow-memory-flush.service/.timer`,
-`OnCalendar=*:0/1`) and uses non-blocking `systemctl --user start --no-block`;
-disabling/uninstalling one host removes the scheduler only when no other host
-still uses `read_capture`. On macOS/Windows the Hook wake-up starts a detached
-local `memory flush` process as the fallback instead of silently dropping
-flush; those platforms do not yet have a periodic timer, so an idle turn below
-the sealing threshold is flushed by the next hook wake or a manual flush. Hook
-local processing never blocks on systemd/network.
+- `pending` batches retry on transient errors or a lost receipt.
+- `confirmed` batches only need local cleanup.
+- `rejected` batches require intervention. Check identity, instance, mode and
+  permissions before using `queue retry`. Discard removes local files.
+- Unbatched turns and pending or rejected batches expire after seven days.
+
+Desktop alone delivers batches. The CLI accepts `memory flush` and reports
+Desktop ownership without sending requests or scheduling a background job.
 
 ## Host integrations and packaging
 
 `ragflow-cli memory setup` defaults to discovering the local desktop instance and
 verifying identity/target through its local API with the desktop control
 credential; no `--server` or API key is required. It writes the trusted config
-(including `local_instance_id`), installs host hook/plugin unless `--no-hooks`,
-and installs the Linux scheduler unless `--no-scheduler`. `--mode disabled` is
-equivalent to `--disable` and freezes unconfirmed batches. It never copies
-credentials into host config files.
+(including `local_instance_id`) and installs host hooks or the plugin unless
+`--no-hooks` is set. Setup never installs a scheduler or copies credentials
+into host configuration files.
 
 - **Codex**: native command hooks merged into `$CODEX_HOME/hooks.json` for
-  SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop, Interrupt,
-  SessionEnd, PreCompact, PostCompact, SubagentStart, SubagentStop.
-- **DSH**: native Cordis plugin `plugins/dsh-ragflow-memory` listening to
-  `session/created` (Cordis emit) and `session/event` + `agent/pre-step`;
-  `turn/end.data.reason` is decoded as DSH's tagged object; reminders use a
-  `notice` source with summary; child sessions attach task/tool evidence/result
-  to the parent via SubagentStart/UserPrompt/SubagentStop. Setup stages the
-  plugin and writes a Cordis `insert` patch for `dsh --patch` or merging into a
-  profile patch layer; the real DSH profile is not edited and setup reports
-  `host_configured=false` until the user mounts that patch.
+  SessionStart, UserPromptSubmit, Stop, Interrupt, SessionEnd, PreCompact and
+  PostCompact. At completion the CLI can recover current-turn evidence from
+  a trusted Codex session file.
+- **DSH**: the Cordis plugin assembles public messages, tool results and
+  child-session evidence in memory and hands the completed turn to the CLI.
+  Setup stages the plugin and writes a Cordis insert patch. The user mounts
+  the patch in the DSH profile.
+
 - **WorkBuddy**: hooks merged into `$WORKBUDDY_HOME/settings.json`; uses
   `generation_id` when present and never substitutes `messageId`/`traceId`.
   Protocol references: <https://www.workbuddy.ai/docs/zh/cli/hooks> and
@@ -423,7 +387,8 @@ credentials into host config files.
   a different event subset (especially PreCompact/PostCompact/SessionEnd/
   SubagentStart/SubagentStop), `agent_id`/`agent_type`/`interrupt` fields, and
   `hookSpecificOutput` reminder support; missing `generation_id` degrades to
-  stable prompt dedup/incomplete marking.
+  prompt matching and skipping ambiguous completions. Only evidence included
+  in a completion can be captured.
 
 Desktop packaging (`desktop/stage-sidecar.sh` and platform Tauri resource
 configs) stages both `ragflow-desktop` and `ragflow-desktop-cli` beside the
@@ -443,7 +408,7 @@ WorkBuddy.
   queue), `internal/handler`, `internal/service`, engine packages.
 - Desktop build: `bash build.sh --desktop`.
 - DSH plugin sample test: `node plugins/dsh-ragflow-memory/test.mjs`.
-- `TestAgentMemoryCaptureAcrossEngines` is an integration-tier test covering the
+- `TestMemoryCaptureAcrossEngines` is an integration-tier test covering the
   capture write path, Raw read/search, vector backfill, withdrawal, and
   extraction task checks against MySQL plus Elasticsearch, OpenSearch, and
   Infinity; it requires the service environment variables documented in the

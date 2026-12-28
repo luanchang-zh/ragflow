@@ -42,28 +42,55 @@ const (
 // host's native event stream; transcript_path is deliberately absent and never
 // read.
 type Event struct {
-	Host                 string         `json:"host"`
-	HookEventName        string         `json:"hook_event_name"`
-	SessionID            string         `json:"session_id"`
-	TurnID               string         `json:"turn_id,omitempty"`
-	CWD                  string         `json:"cwd,omitempty"`
-	Timestamp            string         `json:"timestamp,omitempty"`
-	Source               string         `json:"source,omitempty"`
-	Trigger              string         `json:"trigger,omitempty"`
-	Reason               string         `json:"reason,omitempty"`
-	Prompt               string         `json:"prompt,omitempty"`
-	ToolName             string         `json:"tool_name,omitempty"`
-	ToolUseID            string         `json:"tool_use_id,omitempty"`
-	ToolInput            map[string]any `json:"tool_input,omitempty"`
-	ToolResponse         any            `json:"tool_response,omitempty"`
-	LastAssistantMessage string         `json:"last_assistant_message,omitempty"`
-	Progress             []string       `json:"progress,omitempty"`
-	IsError              bool           `json:"is_error,omitempty"`
-	AgentID              string         `json:"agent_id,omitempty"`
-	AgentType            string         `json:"agent_type,omitempty"`
-	Attachments          []Attachment   `json:"attachments,omitempty"`
-	EventSeq             int            `json:"event_seq,omitempty"`
-	Interrupted          bool           `json:"interrupted,omitempty"`
+	Host                 string          `json:"host"`
+	HookEventName        string          `json:"hook_event_name"`
+	SessionID            string          `json:"session_id"`
+	TurnID               string          `json:"turn_id,omitempty"`
+	CWD                  string          `json:"cwd,omitempty"`
+	Timestamp            string          `json:"timestamp,omitempty"`
+	Source               string          `json:"source,omitempty"`
+	Trigger              string          `json:"trigger,omitempty"`
+	Reason               string          `json:"reason,omitempty"`
+	Prompt               string          `json:"prompt,omitempty"`
+	ToolName             string          `json:"tool_name,omitempty"`
+	ToolUseID            string          `json:"tool_use_id,omitempty"`
+	ToolInput            map[string]any  `json:"tool_input,omitempty"`
+	ToolResponse         any             `json:"tool_response,omitempty"`
+	LastAssistantMessage string          `json:"last_assistant_message,omitempty"`
+	Progress             []string        `json:"progress,omitempty"`
+	IsError              bool            `json:"is_error,omitempty"`
+	AgentID              string          `json:"agent_id,omitempty"`
+	AgentType            string          `json:"agent_type,omitempty"`
+	Attachments          []Attachment    `json:"attachments,omitempty"`
+	EventSeq             int             `json:"event_seq,omitempty"`
+	Interrupted          bool            `json:"interrupted,omitempty"`
+	ToolCalls            []EventToolCall `json:"tool_calls,omitempty"`
+	Subagents            []EventSubagent `json:"subagents,omitempty"`
+	// TranscriptPath is only accepted from Codex events and is validated by
+	// the CLI against the trusted Codex session directory. It is never
+	// serialized into a snapshot, Turn file, or diagnostic.
+	TranscriptPath string `json:"-"`
+}
+
+// EventToolCall carries an already paired tool exchange from a long-lived
+// host plugin (DSH). Short-lived hook hosts rebuild tool evidence from a
+// trusted current-turn transcript instead of persisting half-turn state.
+type EventToolCall struct {
+	ToolName      string         `json:"tool_name,omitempty"`
+	ToolUseID     string         `json:"tool_use_id,omitempty"`
+	ToolInput     map[string]any `json:"tool_input,omitempty"`
+	ToolResponse  any            `json:"tool_response,omitempty"`
+	IsError       bool           `json:"is_error,omitempty"`
+	ResultMissing bool           `json:"result_missing,omitempty"`
+}
+
+type EventSubagent struct {
+	AgentID   string `json:"agent_id,omitempty"`
+	AgentType string `json:"agent_type,omitempty"`
+	Task      string `json:"task,omitempty"`
+	Summary   string `json:"summary,omitempty"`
+	Output    string `json:"output,omitempty"`
+	Status    string `json:"status,omitempty"`
 }
 
 // HostCapabilities documents each adapter's native integration source and
@@ -86,10 +113,10 @@ func HostCapabilitiesFor(host string) HostCapabilities {
 			Host:               HostCodex,
 			Integration:        "native command hooks in $CODEX_HOME/hooks.json (~/.codex/hooks.json)",
 			InstallTarget:      "~/.codex/hooks.json",
-			NativeEvents:       []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "Interrupt", "SessionEnd", "PreCompact", "PostCompact", "SubagentStart", "SubagentStop"},
+			NativeEvents:       []string{"SessionStart", "UserPromptSubmit", "Stop", "Interrupt", "SessionEnd", "PreCompact", "PostCompact"},
 			TurnIdentity:       "turn_id when supplied; otherwise stable per-session sequence with active-turn dedup",
-			VerifiedInThisTree: "offline adapter samples and queue tests only; not run against a real Codex host",
-			KnownLimitations:   []string{"Missing turn_id cannot be deduplicated across arbitrary reordering; such turns are marked incomplete when ambiguous."},
+			VerifiedInThisTree: "offline adapter samples and spool tests only; not run against a real Codex host",
+			KnownLimitations:   []string{"Missing turn_id cannot be deduplicated across arbitrary reordering; ambiguous completions are skipped."},
 		}
 	case HostDSH:
 		return HostCapabilities{
@@ -106,13 +133,13 @@ func HostCapabilitiesFor(host string) HostCapabilities {
 			Host:               HostWorkBuddy,
 			Integration:        "WorkBuddy desktop command hooks in ~/.workbuddy/settings.json (Claude-style hooks map)",
 			InstallTarget:      "~/.workbuddy/settings.json",
-			NativeEvents:       []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionEnd", "PreCompact", "PostCompact"},
+			NativeEvents:       []string{"SessionStart", "UserPromptSubmit", "Stop", "SessionEnd", "PreCompact", "PostCompact"},
 			TurnIdentity:       "generation_id when supplied; messageId and traceId are never substituted",
 			VerifiedInThisTree: "offline adapter samples only; WorkBuddy desktop runtime protocol is not verified on a real host",
 			KnownLimitations: []string{
 				"WorkBuddy desktop protocol differs from CodeBuddy CLI: settings live in ~/.workbuddy/settings.json and generation_id is optional; missing generation_id falls back to stable prompt dedup.",
 				"Unverified on a real desktop host: which CLI hook events are emitted (especially PreCompact/PostCompact/SessionEnd), agent_id/agent_type/interrupt fields, and hookSpecificOutput reminder support.",
-				"SubagentStart/SubagentStop are not registered in WorkBuddy settings because desktop subagent hook events are not verified; if a host emits them through the CLI hook path the queue already handles task/evidence/result attachment.",
+				"Execution evidence is limited to the completion payload. Separate tool and child events are not accumulated.",
 				"Verified fields come from the public WorkBuddy/CodeBuddy hook reference: session_id, optional generation_id (never replaced by messageId/traceId), cwd, hook_event_name, tool_name/tool_input/tool_response, prompt and last_assistant_message. transcript_path is ignored and never read.",
 			},
 			ProtocolSource: "https://www.workbuddy.ai/docs/zh/cli/hooks and https://www.workbuddy.ai/docs/cli/hooks",
@@ -208,6 +235,9 @@ func normalizeClaudeStyle(m map[string]any, host, eventName string, workBuddy bo
 	}
 	// transcript_path is intentionally ignored; no path is ever opened.
 	ev.ToolInput = decodeToolInput(m["tool_input"])
+	if !workBuddy {
+		ev.TranscriptPath = firstString(m, "transcript_path", "transcriptPath")
+	}
 	if v, ok := m["tool_response"]; ok {
 		ev.ToolResponse = v
 	}
@@ -227,6 +257,9 @@ func normalizeClaudeStyle(m map[string]any, host, eventName string, workBuddy bo
 		ev.IsError = true
 	}
 	ev.Attachments = extractAttachments(m)
+	if ev.HookEventName == EventUserPrompt && !isHumanEventSource(ev.Source) {
+		return nil, InvalidArgument("non-user injected prompt is not a human prompt")
+	}
 	return ev, nil
 }
 
@@ -274,6 +307,14 @@ func normalizeDSH(raw []byte) (*Event, *Error) {
 			ev.IsError = true
 		}
 		ev.Attachments = extractAttachments(m)
+		if ev.HookEventName == EventUserPrompt && !isHumanEventSource(ev.Source) {
+			return nil, InvalidArgument("dsh non-user injected prompt is not a human prompt")
+		}
+		ev.ToolCalls = decodeEventToolCalls(m["tool_calls"], ev.ToolResponse, ev.ToolName, ev.ToolUseID, ev.IsError)
+		ev.Subagents = decodeEventSubagents(m["subagents"])
+		if _, exists := m["interrupted"]; exists {
+			ev.Interrupted = boolField(m, "interrupted")
+		}
 		return ev, nil
 	}
 
@@ -305,10 +346,12 @@ func normalizeDSH(raw []byte) (*Event, *Error) {
 	case "user/message":
 		ev.HookEventName = EventUserPrompt
 		source, _ := data["source"].(map[string]any)
+		kind := ""
 		if source != nil {
-			if kind, _ := source["kind"].(string); kind != "" && kind != "user" {
-				return nil, InvalidArgument("dsh non-user injected message is not a human prompt")
-			}
+			kind, _ = source["kind"].(string)
+		}
+		if kind != "user" {
+			return nil, InvalidArgument("dsh non-user injected message is not a human prompt")
 		}
 		ev.Prompt = contentText(data["content"])
 		ev.Attachments = contentAttachments(data["content"])
@@ -397,6 +440,76 @@ func normalizeDSH(raw []byte) (*Event, *Error) {
 		return nil, InvalidArgument(fmt.Sprintf("unsupported dsh session event %q", eventType))
 	}
 	return ev, nil
+}
+
+func isHumanEventSource(source string) bool {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "", "user", "human":
+		return true
+	default:
+		return false
+	}
+}
+
+func decodeEventToolCalls(raw any, fallbackResponse any, fallbackTool, fallbackID string, fallbackError bool) []EventToolCall {
+	if raw == nil {
+		if fallbackTool == "" && fallbackID == "" {
+			return nil
+		}
+		return []EventToolCall{{
+			ToolName: fallbackTool, ToolUseID: fallbackID,
+			ToolResponse: fallbackResponse, IsError: fallbackError,
+		}}
+	}
+	list, _ := raw.([]any)
+	out := make([]EventToolCall, 0, len(list))
+	for _, item := range list {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		call := EventToolCall{
+			ToolName:      firstString(m, "tool_name", "toolName", "name"),
+			ToolUseID:     firstString(m, "tool_use_id", "toolUseId", "call_id", "callId"),
+			ToolInput:     decodeToolInput(m["tool_input"]),
+			ToolResponse:  m["tool_response"],
+			IsError:       boolField(m, "is_error"),
+			ResultMissing: boolField(m, "result_missing"),
+		}
+		if toolResponseIsError(call.ToolResponse) {
+			call.IsError = true
+		}
+		if call.ToolName != "" || call.ToolUseID != "" {
+			out = append(out, call)
+		}
+	}
+	return out
+}
+
+func decodeEventSubagents(raw any) []EventSubagent {
+	list, _ := raw.([]any)
+	out := make([]EventSubagent, 0, len(list))
+	for _, item := range list {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		sub := EventSubagent{
+			AgentID:   firstString(m, "agent_id", "agentId"),
+			AgentType: firstString(m, "agent_type", "agentType"),
+			Task:      firstString(m, "task"),
+			Summary:   firstString(m, "summary"),
+			Output:    firstString(m, "output"),
+			Status:    firstString(m, "status"),
+		}
+		if sub.Status == "" {
+			sub.Status = "completed"
+		}
+		if sub.Task != "" || sub.AgentType != "" || sub.Summary != "" || sub.AgentID != "" {
+			out = append(out, sub)
+		}
+	}
+	return out
 }
 
 func mapHookEventName(name string) (string, bool) {

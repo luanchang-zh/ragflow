@@ -25,7 +25,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,9 +35,16 @@ import (
 	"ragflow/internal/common"
 	"ragflow/internal/dao"
 	"ragflow/internal/engine"
+	enginetypes "ragflow/internal/engine/types"
 	"ragflow/internal/entity"
 	memorypkg "ragflow/internal/memory"
 	"ragflow/internal/permission"
+)
+
+const (
+	memoryCaptureKeyField  = "capture_key"
+	memoryCaptureHashField = "payload_hash"
+	memoryCaptureKeyScope  = "ragflow-memory-capture-key-v1"
 )
 
 type storedRawCapture struct {
@@ -52,6 +58,14 @@ func memoryCaptureHash(value any) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func memoryCaptureKey(tenantID, memoryID, principal, key string) string {
+	encoded, _ := json.Marshal([]string{memoryCaptureKeyScope, tenantID, memoryID, principal, key})
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
+}
+
+// memoryRawSourceID formats the Raw document ID (and its index key) for one
+// memory row.
 func memoryRawSourceID(memoryID string, rawID int64) string {
 	return fmt.Sprintf("%s_%d", memoryID, rawID)
 }
@@ -62,8 +76,8 @@ func newMemoryRawID() (int64, error) {
 		return 0, err
 	}
 	// Fallback only for callers without kvrocks (tests). Keep it in the 31-bit
-	// range of the Infinity integer mapping; production uses the
-	// shared kvrocks auto-increment generator.
+	// range of the Infinity integer mapping; production uses the shared kvrocks
+	// auto-increment generator.
 	return int64(binary.BigEndian.Uint32(buf[:4])&0x7ffffffe) + 1, nil
 }
 
@@ -128,9 +142,8 @@ func captureMemoryMessage(req *memorypkg.CaptureRequest) MemoryMessage {
 	return msg
 }
 
-// SaveMemoryCapture persists one hook capture batch. No model call happens on
-// this path: the Raw document and its durable visibility record come first,
-// while embedding and Facts extraction run asynchronously.
+// SaveMemoryCapture confirms the Raw document before scheduling independent
+// vectorization and Facts extraction tasks.
 func (s *MemoryService) SaveMemoryCapture(ctx context.Context, memoryID string, req *memorypkg.CaptureRequest) (*memorypkg.CaptureReceipt, *memorypkg.Error) {
 	if err := memorypkg.ValidateCaptureRequest(req); err != nil {
 		return nil, err
@@ -159,8 +172,6 @@ func (s *MemoryService) SaveMemoryCapture(ctx context.Context, memoryID string, 
 		if err := memorypkg.ValidateOperationKey(key); err != nil {
 			return nil, err
 		}
-	} else {
-		key = common.GenerateUUID()
 	}
 	principal := permission.UserIDFromContext(ctx)
 	if strings.TrimSpace(principal) == "" {
@@ -180,6 +191,37 @@ func (s *MemoryService) SaveMemoryCapture(ctx context.Context, memoryID string, 
 	}
 	canonical.Messages = redactedMessages
 	payloadHash := memoryCaptureHash(canonical)
+	captureKey := ""
+	if keyed {
+		captureKey = memoryCaptureKey(mem.TenantID, memoryID, principal, key)
+	}
+	msg := captureMemoryMessage(&canonical)
+
+	// Resolve the offline model dimension and ensure the document structure
+	// (including the new capture columns) exists before the first lookup.
+	vectorSize, sizeErr := s.resolveRawVectorSize(ctx, mem)
+	if sizeErr != nil {
+		return nil, memorypkg.NewError(memorypkg.ErrUnavailable, sizeErr.Error(), false)
+	}
+	indexName := MemoryIndexName(mem.TenantID)
+	if err := s.docEngine.CreateChunkStore(ctx, indexName, mem.ID, vectorSize, "", ""); err != nil {
+		common.Warn(fmt.Sprintf("memory: ensure capture index mapping failed: %v", err))
+		return nil, memorypkg.NewError(memorypkg.ErrUnavailable, "Memory search mapping is temporarily unavailable.", true)
+	}
+
+	existingID, existingErr := s.findCapturedRawByKey(ctx, mem, captureKey, payloadHash)
+	if existingErr != nil {
+		return nil, existingErr
+	}
+	if existingID != 0 {
+		taskIDs, ensureErr := s.ensureCaptureTasks(ctx, mem, existingID, msg, vectorSize)
+		if ensureErr != nil {
+			return nil, memorypkg.NewError(memorypkg.ErrOutcomeUnknown, "The capture was saved but its processing tasks could not be confirmed; retry the same request key.", true)
+		}
+		s.publishCaptureTaskWakeups(ctx, mem.TenantID, taskIDs)
+		return captureReceipt(existingID, true), nil
+	}
+
 	rawID := int64(0)
 	if s.kvrocksClient != nil {
 		rawID = s.kvrocksClient.GenerateAutoIncrementID(ctx, "id_generator", "memory", 1, nil)
@@ -191,65 +233,181 @@ func (s *MemoryService) SaveMemoryCapture(ctx context.Context, memoryID string, 
 			return nil, memorypkg.NewError(memorypkg.ErrUnavailable, "Failed to reserve a raw ID.", true)
 		}
 	}
-	op := entity.MemoryCaptureOperation{
-		ID:          memoryCaptureHash([]string{mem.TenantID, memoryID, principal, key}),
-		MemoryID:    memoryID,
-		PayloadHash: payloadHash,
-		RawID:       rawID,
-		State:       "reserved",
-	}
-	msg := captureMemoryMessage(&canonical)
-	if e := checkCaptureReadBudget(op.RawID, msg); e != nil {
+	if e := checkCaptureReadBudget(rawID, msg); e != nil {
 		return nil, e
 	}
-	vectorSize, sizeErr := s.resolveRawVectorSize(ctx, mem)
-	if sizeErr != nil {
-		return nil, memorypkg.NewError(memorypkg.ErrUnavailable, sizeErr.Error(), false)
+	doc := buildCapturedRawMessage(rawID, mem.ID, msg, vectorSize)
+	doc[memoryCaptureKeyField] = captureKey
+	doc[memoryCaptureHashField] = payloadHash
+	doc["raw_input_json"] = string(mustJSON(storedRawCapture{MemoryMessage: msg, VectorSize: vectorSize}))
+	if _, err := s.docEngine.InsertChunks(ctx, []map[string]any{doc}, indexName, mem.ID, ""); err != nil {
+		common.Warn(fmt.Sprintf("memory: raw capture insert failed: %v", err))
+		return nil, memorypkg.NewError(memorypkg.ErrOutcomeUnknown, "The capture outcome is unknown; verify the original request before retrying.", keyed)
 	}
-	insert := s.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&op)
-	if insert.Error != nil {
-		return nil, memorypkg.NewError(memorypkg.ErrUnavailable, "Failed to reserve the capture operation.", true)
+	// Confirm the Raw body is readable before scheduling derived work. A
+	// transient failure leaves the turn retryable under the same key.
+	row, err := s.getMemoryDocument(ctx, mem.TenantID, mem.ID, rawID)
+	if err != nil || row == nil || !memoryRecordVisible(row) {
+		return nil, memorypkg.NewError(memorypkg.ErrOutcomeUnknown, "The capture outcome is unknown; verify the original request before retrying.", keyed)
 	}
-	wasExisting := insert.RowsAffected == 0
-	var taskID string
-	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", op.ID).Take(&op).Error; err != nil {
-			return err
-		}
-		if op.State == "forgotten" {
-			return memorypkg.NotFound()
-		}
-		if op.PayloadHash != payloadHash {
-			return memorypkg.NewError(memorypkg.ErrIdempotency, "The operation key was already used for a different payload.", false)
-		}
-		id, err := s.completeCaptureWrite(ctx, tx, mem, &op, &msg, vectorSize)
-		if err != nil {
-			return err
-		}
-		taskID = id
-		return nil
-	})
-	if err != nil {
-		common.Warn(fmt.Sprintf("memory: capture completion failed: %v", err))
-		var ae *memorypkg.Error
-		if errors.As(err, &ae) {
-			return nil, ae
-		}
-		return nil, memorypkg.NewError(memorypkg.ErrOutcomeUnknown, "The capture outcome is unknown; verify the original operation before retrying.", keyed)
+	taskIDs, ensureErr := s.ensureCaptureTasks(ctx, mem, rawID, msg, vectorSize)
+	if ensureErr != nil {
+		return nil, memorypkg.NewError(memorypkg.ErrOutcomeUnknown, "The capture was saved but its processing tasks could not be confirmed; retry the same request key.", true)
 	}
-	if taskID != "" {
-		svc := NewMemoryMessageService(s)
-		if publishErr := publishMemoryTaskWakeup(ctx, svc.taskPublisher, svc.tierResolver, mem.TenantID, taskID); publishErr != nil {
-			common.Warn(fmt.Sprintf("memory: capture task wake-up failed; reconciler will retry: %v", publishErr))
-		}
-	}
+	s.publishCaptureTaskWakeups(ctx, mem.TenantID, taskIDs)
+	return captureReceipt(rawID, false), nil
+}
+
+func captureReceipt(rawID int64, deduplicated bool) *memorypkg.CaptureReceipt {
 	return &memorypkg.CaptureReceipt{
-		ID:           strconv.FormatInt(op.RawID, 10),
+		ID:           strconv.FormatInt(rawID, 10),
 		Type:         memorypkg.RecordTypeRaw,
 		Origin:       memorypkg.OriginHook,
 		Status:       "saved",
-		Deduplicated: wasExisting,
-	}, nil
+		Deduplicated: deduplicated,
+	}
+}
+
+// findCapturedRawByKey returns 0 when a keyed search confirms no matching Raw
+// exists. Any read error is surfaced as retryable instead of being mistaken for
+// a miss. A hidden/forgotten matching Raw is refused rather than recreated.
+func (s *MemoryService) findCapturedRawByKey(ctx context.Context, mem *entity.Memory, captureKey, payloadHash string) (int64, *memorypkg.Error) {
+	if captureKey == "" {
+		return 0, nil
+	}
+	result, err := s.docEngine.Search(ctx, &enginetypes.SearchRequest{
+		IndexNames:   memorySearchIndexNames([]*entity.Memory{mem}, s.docEngine),
+		SelectFields: []string{"id", "message_id", "memory_id", "message_type", "status", "forget_at", memoryCaptureKeyField, memoryCaptureHashField},
+		Filter: map[string]interface{}{
+			"memory_id":           []string{mem.ID},
+			"message_type":        []string{memorypkg.MessageTypeRaw},
+			memoryCaptureKeyField: captureKey,
+		},
+		IncludeUnavailable: true,
+		Limit:              10,
+		Offset:             0,
+	})
+	if err != nil {
+		return 0, memorypkg.NewError(memorypkg.ErrUnavailable, "Failed to verify capture idempotency; retry with the same key.", true)
+	}
+	if result == nil || len(result.Chunks) == 0 {
+		return 0, nil
+	}
+	matchingVisible := int64(0)
+	hiddenSeen := false
+	for _, chunk := range result.Chunks {
+		if chunk == nil {
+			continue
+		}
+		if memoryStringParam(chunk["memory_id"]) != mem.ID ||
+			strings.ToLower(strings.TrimSpace(memoryStringParam(chunk["message_type"]))) != memorypkg.MessageTypeRaw {
+			continue
+		}
+		if memoryStringParam(chunk[memoryCaptureKeyField]) != captureKey {
+			continue
+		}
+		if memoryStringParam(chunk[memoryCaptureHashField]) != payloadHash {
+			return 0, memorypkg.NewError(memorypkg.ErrIdempotency, "The request key was already used for a different payload.", false)
+		}
+		if !memoryRecordVisible(chunk) {
+			hiddenSeen = true
+			continue
+		}
+		id, ok := memoryRecordNumericID(chunk)
+		if !ok || id <= 0 {
+			if parsed, parsedOK := parseMemoryRecordID(memoryRecordIDString(chunk, 0)); parsedOK {
+				id, ok = parsed, true
+			}
+		}
+		if !ok || id <= 0 {
+			return 0, memorypkg.NewError(memorypkg.ErrUnavailable, "Failed to read the existing capture receipt; retry with the same key.", true)
+		}
+		if matchingVisible == 0 || id < matchingVisible {
+			matchingVisible = id
+		}
+	}
+	if matchingVisible > 0 {
+		return matchingVisible, nil
+	}
+	if hiddenSeen {
+		return 0, memorypkg.NotFound()
+	}
+	return 0, nil
+}
+
+func (s *MemoryService) publishCaptureTaskWakeups(ctx context.Context, tenantID string, taskIDs []string) {
+	if len(taskIDs) == 0 {
+		return
+	}
+	svc := NewMemoryMessageService(s)
+	for _, taskID := range taskIDs {
+		if publishErr := publishMemoryTaskWakeup(ctx, svc.taskPublisher, svc.tierResolver, tenantID, taskID); publishErr != nil {
+			common.Warn(fmt.Sprintf("memory: capture task wake-up failed; reconciler will retry: %v", publishErr))
+		}
+	}
+}
+
+func captureTaskExists(tx *gorm.DB, memoryID, kind string, sourceID int64) (bool, error) {
+	query := tx.Model(&entity.MemoryTask{}).Where("memory_id = ? AND kind = ? AND source_id = ?", memoryID, kind, sourceID)
+	var count int64
+	if err := query.Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// ensureCaptureTasks adds any missing independent vectorize/extract task for a
+// durable Raw row. Existing tasks in any state are left untouched so replayed
+// requests never re-trigger Facts or duplicate vectorization.
+func (s *MemoryService) ensureCaptureTasks(ctx context.Context, mem *entity.Memory, rawID int64, msg MemoryMessage, vectorSize int) ([]string, error) {
+	if s == nil || s.db == nil || mem == nil || rawID <= 0 {
+		return nil, errors.New("capture task storage is unavailable")
+	}
+	var created []string
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var locked entity.Memory
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", mem.ID).Take(&locked).Error; err != nil {
+			return err
+		}
+		kinds := []string{entity.MemoryTaskKindVectorize}
+		if len(resolveMemoryCompileKinds(dao.GetMemoryTypeHuman(locked.MemoryType))) > 0 {
+			kinds = append(kinds, entity.MemoryTaskKindExtract)
+		}
+		for _, kind := range kinds {
+			exists, err := captureTaskExists(tx, mem.ID, kind, rawID)
+			if err != nil {
+				return err
+			}
+			if exists {
+				continue
+			}
+			// Raw owns the transcript. Jobs only need attribution and the source ID.
+			work := &entity.MemoryTask{
+				MemoryID: mem.ID, Kind: kind, SourceID: rawID,
+				State: entity.MemoryTaskStatePending,
+				Input: entity.JSONMap{
+					"raw_source": true, "origin": memorypkg.OriginHook, "host": msg.Host,
+					"user_id": msg.UserID, "agent_id": msg.AgentID, "session_id": msg.SessionID,
+				},
+			}
+			if kind == entity.MemoryTaskKindExtract {
+				task := newMemoryTaskProjection(rawID, mem.ID)
+				if err := tx.Create(task).Error; err != nil {
+					return err
+				}
+				work.TaskID = task.ID
+			} else {
+				work.TaskID = newUUIDString()
+				work.Input["vector_size"] = vectorSize
+			}
+			if err := tx.Create(work).Error; err != nil {
+				return err
+			}
+			created = append(created, work.TaskID)
+		}
+		return nil
+	})
+	return created, err
 }
 
 func checkCaptureReadBudget(rawID int64, msg MemoryMessage) *memorypkg.Error {
@@ -264,99 +422,6 @@ func checkCaptureReadBudget(rawID int64, msg MemoryMessage) *memorypkg.Error {
 		return e
 	}
 	return memorypkg.CheckResponseSize(mcpBody, 0)
-}
-
-func (s *MemoryService) completeCaptureWrite(ctx context.Context, tx *gorm.DB, mem *entity.Memory, op *entity.MemoryCaptureOperation, msg *MemoryMessage, vectorSize int) (string, error) {
-	var locked entity.Memory
-	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", mem.ID).Take(&locked).Error; err != nil {
-		return "", err
-	}
-	sourceID := memoryRawSourceID(mem.ID, op.RawID)
-	var source entity.MemoryRawSource
-	lookupErr := tx.Where("id = ?", sourceID).Take(&source).Error
-	if lookupErr != nil && !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
-		return "", lookupErr
-	}
-	if lookupErr == nil && (source.Forgotten || !source.Visible) {
-		return "", memorypkg.NotFound()
-	}
-	row, getErr := s.docEngine.GetChunk(ctx, MemoryIndexName(mem.TenantID), sourceID, []string{mem.ID})
-	if getErr != nil && !isMessageDocumentNotFound(getErr) {
-		return "", getErr
-	}
-	missing := getErr != nil || row == nil || isMessageDocumentNotFound(getErr)
-	if missing {
-		if op.State == "saved" {
-			return "", memorypkg.NotFound()
-		}
-		if msg == nil {
-			return "", gorm.ErrRecordNotFound
-		}
-		if vectorSize <= 0 {
-			return "", gorm.ErrRecordNotFound
-		}
-		doc := buildCapturedRawMessage(op.RawID, mem.ID, *msg, vectorSize)
-		doc["raw_input_json"] = string(mustJSON(storedRawCapture{MemoryMessage: *msg, VectorSize: vectorSize}))
-		if err := s.docEngine.CreateChunkStore(ctx, MemoryIndexName(mem.TenantID), mem.ID, vectorSize, "", ""); err != nil {
-			return "", err
-		}
-		if _, err := s.docEngine.InsertChunks(ctx, []map[string]any{doc}, MemoryIndexName(mem.TenantID), mem.ID, ""); err != nil {
-			return "", err
-		}
-		row, getErr = s.docEngine.GetChunk(ctx, MemoryIndexName(mem.TenantID), sourceID, []string{mem.ID})
-		if getErr != nil {
-			return "", getErr
-		}
-	}
-	doc, ok := row.(map[string]any)
-	if !ok || doc == nil || memoryRecordVisible(doc) == false {
-		return "", memorypkg.NotFound()
-	}
-	if memoryStringParam(doc["memory_id"]) != "" && memoryStringParam(doc["memory_id"]) != mem.ID {
-		return "", memorypkg.NotFound()
-	}
-	if msg == nil {
-		var stored storedRawCapture
-		if err := json.Unmarshal([]byte(memoryStringParam(doc["raw_input_json"])), &stored); err != nil {
-			return "", fmt.Errorf("%w: decode stored raw input: %v", errPermanentMemoryTask, err)
-		}
-		msg = &stored.MemoryMessage
-	}
-	if op.State == "saved" {
-		return "", nil
-	}
-	var taskID string
-	if errors.Is(lookupErr, gorm.ErrRecordNotFound) {
-		source = entity.MemoryRawSource{
-			ID: sourceID, MemoryID: mem.ID, RawID: op.RawID, Version: 1,
-			Visible: true, Forgotten: false, VectorReady: false,
-		}
-		if err := tx.Create(&source).Error; err != nil {
-			return "", err
-		}
-		if len(resolveMemoryCompileKinds(getMemoryTypes(&locked))) > 0 {
-			task, memoryTask := buildMemoryTaskRecords(op.RawID, mem.ID, *msg)
-			memoryTask.State = entity.MemoryTaskStatePending
-			memoryTask.LeaseOwner = ""
-			memoryTask.LeaseExpiresAt = nil
-			memoryTask.Input[memorySourcePreparationKey] = false
-			memoryTask.Input["raw_source"] = true
-			memoryTask.Input["source_version"] = 1
-			memoryTask.Input["origin"] = memorypkg.OriginHook
-			memoryTask.Input["host"] = msg.Host
-			if err := tx.Create(task).Error; err != nil {
-				return "", err
-			}
-			if err := tx.Create(memoryTask).Error; err != nil {
-				return "", err
-			}
-			taskID = memoryTask.TaskID
-		}
-	}
-	if err := tx.Model(&entity.MemoryCaptureOperation{}).Where("id = ?", op.ID).Updates(map[string]any{"state": "saved", "next_check_at": nil}).Error; err != nil {
-		return "", err
-	}
-	return taskID, nil
 }
 
 func buildCapturedRawMessage(rawID int64, memoryID string, msg MemoryMessage, vectorSize int) map[string]any {
@@ -397,181 +462,24 @@ func mustJSON(value any) []byte {
 	return encoded
 }
 
-func getMemoryTypes(mem *entity.Memory) []string { return dao.GetMemoryTypeHuman(mem.MemoryType) }
-
-// ReconcileRawWrites completes capture reservations whose Raw document is
-// already durable. It never reconstructs missing text from an operation record.
-func (s *MemoryService) ReconcileRawWrites(ctx context.Context, limit int) error {
-	if s == nil || s.db == nil || s.docEngine == nil {
-		return nil
-	}
-	if !s.db.Migrator().HasTable(&entity.MemoryCaptureOperation{}) {
-		return nil
-	}
-	var ops []entity.MemoryCaptureOperation
-	if err := s.db.WithContext(ctx).
-		Where("state = ? AND (next_check_at IS NULL OR next_check_at <= ?)", "reserved", memoryNow()).
-		Order("CASE WHEN next_check_at IS NULL THEN 0 ELSE 1 END, next_check_at, id").Limit(limit).Find(&ops).Error; err != nil {
-		return err
-	}
-	var allErr error
-	for _, op := range ops {
-		err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", op.ID).Take(&op).Error; err != nil {
-				return err
-			}
-			if op.State != "reserved" {
-				return nil
-			}
-			var mem entity.Memory
-			if err := tx.Where("id = ?", op.MemoryID).Take(&mem).Error; err != nil {
-				return err
-			}
-			_, err := s.completeCaptureWrite(ctx, tx, &mem, &op, nil, 0)
-			return err
-		})
-		if err == nil {
-			continue
-		}
-		if ctx.Err() != nil {
-			return errors.Join(allErr, ctx.Err())
-		}
-		retry := memoryNow().Add(30 * time.Second)
-		updateErr := s.db.WithContext(ctx).Model(&entity.MemoryCaptureOperation{}).
-			Where("id = ? AND state = ?", op.ID, "reserved").Update("next_check_at", retry).Error
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			allErr = errors.Join(allErr, err)
-		}
-		allErr = errors.Join(allErr, updateErr)
-	}
-	return allErr
+func visibleRawDocument(row map[string]any) bool {
+	return strings.EqualFold(strings.TrimSpace(memoryStringParam(row["message_type"])), memorypkg.MessageTypeRaw) && memoryRecordVisible(row)
 }
 
-// transitionRawSource makes withdrawal authoritative before changing the
-// search projection and advances the current source visibility/version.
-func (s *MemoryService) transitionRawSource(ctx context.Context, mem *entity.Memory, rawID int64, visible, forgotten bool) error {
-	if s == nil || s.db == nil {
-		return nil
-	}
-	if !s.db.Migrator().HasTable(&entity.MemoryRawSource{}) {
-		return nil
-	}
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if forgotten {
-			if err := tx.Model(&entity.MemoryCaptureOperation{}).Where("memory_id = ? AND raw_id = ?", mem.ID, rawID).Update("state", "forgotten").Error; err != nil {
-				return err
-			}
-		}
-		var locked entity.Memory
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", mem.ID).Take(&locked).Error; err != nil {
-			return err
-		}
-		var source entity.MemoryRawSource
-		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", memoryRawSourceID(mem.ID, rawID)).Take(&source).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if source.Forgotten {
-			if visible {
-				return fmt.Errorf("raw source is forgotten")
-			}
-			return nil
-		}
-		if source.Visible == visible && !forgotten {
-			return nil
-		}
-		source.Visible = visible
-		source.Forgotten = forgotten
-		source.Version++
-		return tx.Save(&source).Error
-	})
-}
-
-// Ordinary messages have no ledger row. Only a recorded withdrawal hides a
-// source. Query by the composite primary key so identical IDs in different
-// memories stay independent.
-func (s *MemoryService) hiddenRawSources(ctx context.Context, memoryID string, rawIDs []int64) (map[int64]bool, error) {
-	if len(rawIDs) == 0 || s == nil || s.db == nil || !s.db.Migrator().HasTable(&entity.MemoryRawSource{}) {
-		return nil, nil
-	}
-	hidden := make(map[int64]bool)
-	// Keep the bind count below SQLite's variable limit for large recall pools.
-	for batch := range slices.Chunk(rawIDs, 500) {
-		keys := make([]string, len(batch))
-		for i, id := range batch {
-			keys[i] = memoryRawSourceID(memoryID, id)
-		}
-		var withdrawn []int64
-		err := s.db.WithContext(ctx).Model(&entity.MemoryRawSource{}).
-			Where("id IN ? AND (visible = ? OR forgotten = ?)", keys, false, true).
-			Pluck("raw_id", &withdrawn).Error
-		if err != nil {
-			return nil, err
-		}
-		for _, id := range withdrawn {
-			hidden[id] = true
-		}
-	}
-	return hidden, nil
-}
-
-func (s *MemoryService) rawSourceReadable(ctx context.Context, memoryID string, rawID int64) (bool, error) {
-	hidden, err := s.hiddenRawSources(ctx, memoryID, []int64{rawID})
-	return err == nil && !hidden[rawID], err
-}
-
-func (s *MemoryMessageService) rawTaskSourceValid(ctx context.Context, task *entity.MemoryTask) error {
-	raw, _ := task.Input["raw_source"].(bool)
-	if !raw {
-		return nil
-	}
-	if s == nil || s.memories == nil || s.memories.db == nil || !s.memories.db.Migrator().HasTable(&entity.MemoryRawSource{}) {
-		return fmt.Errorf("%w: raw source ledger is unavailable", errPermanentMemoryTask)
-	}
-	var source entity.MemoryRawSource
-	err := s.memories.db.WithContext(ctx).Where("id = ?", memoryRawSourceID(task.MemoryID, task.SourceID)).Take(&source).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return fmt.Errorf("%w: raw source %d not found", errPermanentMemoryTask, task.SourceID)
-	}
+// Recheck visibility at each checkpoint, but decode the transcript only once.
+func (s *MemoryMessageService) rawTaskDocument(ctx context.Context, task *entity.MemoryTask) (map[string]any, error) {
+	mem, err := s.memories.memoryDAO.GetByIDWithContext(ctx, s.memories.db, task.MemoryID)
 	if err != nil {
-		return err
+		return nil, classifyMemoryTaskDependencyError(err)
 	}
-	version := int64(memoryFloatParam(task.Input["source_version"], 0))
-	if source.Forgotten || !source.Visible || version <= 0 || source.Version != version {
-		return fmt.Errorf("%w: Raw source is withdrawn or superseded", errPermanentMemoryTask)
-	}
-	return nil
-}
-
-func (s *MemoryMessageService) loadRawTaskInput(ctx context.Context, task *entity.MemoryTask) (MemoryMessage, error) {
-	if err := s.rawTaskSourceValid(ctx, task); err != nil {
-		return MemoryMessage{}, err
-	}
-	var mem entity.Memory
-	if err := s.memories.db.WithContext(ctx).Where("id = ?", task.MemoryID).Take(&mem).Error; err != nil {
-		return MemoryMessage{}, err
-	}
-	row, err := s.memories.docEngine.GetChunk(ctx, MemoryIndexName(mem.TenantID), memoryRawSourceID(mem.ID, task.SourceID), []string{mem.ID})
+	row, err := s.memories.getMemoryDocument(ctx, mem.TenantID, mem.ID, task.SourceID)
 	if err != nil {
-		if isMessageDocumentNotFound(err) {
-			return MemoryMessage{}, fmt.Errorf("%w: Raw source not found", errPermanentMemoryTask)
-		}
-		return MemoryMessage{}, err
+		return nil, err
 	}
-	doc, ok := row.(map[string]any)
-	if !ok || !memoryRecordVisible(doc) {
-		return MemoryMessage{}, fmt.Errorf("%w: Raw source not found", errPermanentMemoryTask)
+	if !visibleRawDocument(row) {
+		return nil, fmt.Errorf("%w: Raw source is hidden, forgotten, or missing", errPermanentMemoryTask)
 	}
-	var stored storedRawCapture
-	if err := json.Unmarshal([]byte(memoryStringParam(doc["raw_input_json"])), &stored); err != nil {
-		return MemoryMessage{}, fmt.Errorf("%w: decode Raw source: %v", errPermanentMemoryTask, err)
-	}
-	msg := stored.MemoryMessage
-	msg.Origin = memorypkg.OriginHook
-	return msg, nil
+	return row, nil
 }
 
 // memoryRecordVisible reports whether a stored memory row is active and not

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -48,8 +49,10 @@ type memoryTestDocEngine struct {
 	rows          map[string]map[string]interface{}
 	storeSizes    []int
 	failStoreSize bool
+	searchErr     error
 	updates       []map[string]interface{}
 	createdStores []string
+	captureSearch *enginetypes.SearchRequest
 }
 
 func newMemoryTestDocEngine(engineType string) *memoryTestDocEngine {
@@ -114,6 +117,12 @@ func (e *memoryTestDocEngine) UpdateChunks(_ context.Context, condition map[stri
 func (e *memoryTestDocEngine) Search(_ context.Context, req *enginetypes.SearchRequest) (*enginetypes.SearchResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if _, keyed := req.Filter[memoryCaptureKeyField]; keyed {
+		e.captureSearch = req
+	}
+	if e.searchErr != nil {
+		return nil, e.searchErr
+	}
 	var rows []map[string]interface{}
 	for _, row := range e.rows {
 		if !matchMemoryTestFilter(row, req.Filter) {
@@ -153,8 +162,10 @@ func matchMemoryTestFilter(row map[string]interface{}, filter map[string]interfa
 	for key, want := range filter {
 		switch key {
 		case "must_not":
-			continue
-		case "memory_id", "message_type", "host", "agent_id", "session_id", "user_id":
+			if strings.TrimSpace(memoryStringParam(row["forget_at"])) != "" {
+				return false
+			}
+		case "memory_id", "message_type", "host", "agent_id", "session_id", "user_id", "capture_key", "payload_hash":
 			switch values := want.(type) {
 			case string:
 				if memoryStringParam(row[key]) != values {
@@ -188,9 +199,6 @@ func matchMemoryTestFilter(row map[string]interface{}, filter map[string]interfa
 				return false
 			}
 		}
-	}
-	if strings.TrimSpace(memoryStringParam(row["forget_at"])) != "" {
-		return false
 	}
 	return true
 }
@@ -276,9 +284,6 @@ func setupMemoryCaptureTest(t *testing.T, memoryType int64, engineType string) (
 	db := setupConsolidationTestDB(t)
 	cleanupDB := testutil.ReplaceDBForTest(t, db)
 	t.Cleanup(cleanupDB)
-	if err := db.AutoMigrate(&entity.MemoryCaptureOperation{}, &entity.MemoryRawSource{}); err != nil {
-		t.Fatal(err)
-	}
 	if err := db.Create(&entity.TenantModelProvider{ID: "prov-agent", UserID: "user-1", TenantID: "user-1", ProviderName: "SILICONFLOW"}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -342,22 +347,18 @@ func TestMemoryCapturePersistsRawWithoutModelAndIsIdempotent(t *testing.T) {
 			t.Fatalf("raw content missing %q:\n%s", want, content)
 		}
 	}
-	if memoryStringParam(row["origin"]) != "hook" || memoryStringParam(row["raw_input_json"]) == "" {
+	if memoryStringParam(row["origin"]) != "hook" || memoryStringParam(row["raw_input_json"]) == "" ||
+		memoryStringParam(row["capture_key"]) == "" || memoryStringParam(row["payload_hash"]) == "" {
 		t.Fatalf("raw metadata missing: %+v", row)
 	}
-	var source entity.MemoryRawSource
-	if err := db.Where("id = ?", docID).Take(&source).Error; err != nil || !source.Visible || source.Forgotten || source.Version != 1 || source.VectorReady {
-		t.Fatalf("source = %+v, err %v", source, err)
-	}
 	rawID, _ := parseMemoryRecordID(receipt.ID)
-	var op entity.MemoryCaptureOperation
-	if err := db.Where("memory_id = ? AND raw_id = ?", "mem-1", rawID).Take(&op).Error; err != nil || op.State != "saved" {
-		t.Fatalf("capture operation = %+v, err %v", op, err)
+	var tasks []entity.MemoryTask
+	if err := db.Where("memory_id = ?", "mem-1").Find(&tasks).Error; err != nil {
+		t.Fatal(err)
 	}
-	var taskCount int64
-	db.Model(&entity.MemoryTask{}).Count(&taskCount)
-	if taskCount != 0 {
-		t.Fatalf("raw-only capture created %d extraction tasks", taskCount)
+	if len(tasks) != 1 || tasks[0].Kind != entity.MemoryTaskKindVectorize || tasks[0].State != entity.MemoryTaskStatePending ||
+		tasks[0].SourceID != rawID || tasks[0].Input["raw_source"] != true {
+		t.Fatalf("raw-only capture tasks = %+v", tasks)
 	}
 	if len(eng.storeSizes) == 0 || eng.storeSizes[0] <= 0 {
 		t.Fatalf("create store sizes = %v", eng.storeSizes)
@@ -367,6 +368,11 @@ func TestMemoryCapturePersistsRawWithoutModelAndIsIdempotent(t *testing.T) {
 	again, err := svc.SaveMemoryCapture(ctx, "mem-1", req)
 	if err != nil || again.ID != receipt.ID || !again.Deduplicated {
 		t.Fatalf("replay = %+v, err %+v", again, err)
+	}
+	var replayTaskCount int64
+	db.Model(&entity.MemoryTask{}).Where("memory_id = ?", "mem-1").Count(&replayTaskCount)
+	if replayTaskCount != 1 {
+		t.Fatalf("replay duplicated tasks: %d", replayTaskCount)
 	}
 	// Same key different payload is a conflict.
 	conflict := *req
@@ -382,6 +388,19 @@ func TestMemoryCapturePersistsRawWithoutModelAndIsIdempotent(t *testing.T) {
 	if err != nil || receipt2.ID == receipt.ID {
 		t.Fatalf("second receipt = %+v, err %+v", receipt2, err)
 	}
+	// A keyed query failure is retryable and must not be treated as a miss or
+	// insert a duplicate Raw document.
+	eng.searchErr = context.DeadlineExceeded
+	beforeFailureRows := len(eng.rows)
+	failedReq := *req
+	failedReq.IdempotencyKey = "batch:test-query-failure"
+	if _, queryErr := svc.SaveMemoryCapture(ctx, "mem-1", &failedReq); queryErr == nil || !queryErr.Retryable {
+		t.Fatalf("query failure err = %+v", queryErr)
+	}
+	if len(eng.rows) != beforeFailureRows {
+		t.Fatal("query failure was treated as a miss and wrote a duplicate Raw")
+	}
+	eng.searchErr = nil
 
 	// Agent raw search works offline and browse returns newest first.
 	resp, sErr := svc.SearchMemoryRecords(ctx, "mem-1", &memorypkg.SearchRequest{Types: []string{memorypkg.MessageTypeRaw}, Query: "tests", Limit: 10, PreviewChars: 20})
@@ -401,14 +420,14 @@ func TestMemoryCapturePersistsRawWithoutModelAndIsIdempotent(t *testing.T) {
 	if _, sErr := svc.SearchMemoryRecords(ctx, "mem-1", &memorypkg.SearchRequest{Types: []string{memorypkg.MessageTypeFacts, memorypkg.MessageTypeObservation}}); sErr == nil || sErr.Code != memorypkg.ErrPipelineDisabled {
 		t.Fatalf("facts scope err = %+v", sErr)
 	}
-	// Detail readback checks the source ledger.
+	// Detail reads use the stored Raw document.
 	rec, gErr := svc.GetMemoryRecord(ctx, "mem-1", receipt.ID)
 	if gErr != nil || rec.Type != "raw" || !strings.Contains(rec.Content, "run tests") {
 		t.Fatalf("get = %+v, err %+v", rec, gErr)
 	}
 }
 
-func TestMemoryCaptureFactsTaskVisibilityLedgerAndFailClosed(t *testing.T) {
+func TestMemoryCaptureFactsTaskDocumentVisibilityAndFailClosed(t *testing.T) {
 	db, svc, eng := setupMemoryCaptureTest(t, int64(dao.MemoryTypeRaw|dao.MemoryTypeFacts), "elasticsearch")
 	ctx := memoryOwnerCtx()
 	req := &memorypkg.CaptureRequest{
@@ -419,71 +438,121 @@ func TestMemoryCaptureFactsTaskVisibilityLedgerAndFailClosed(t *testing.T) {
 			Execution:  []memorypkg.ExecutionItem{{Type: "test", Command: "go test", Status: "failed", Error: "boom"}},
 		}},
 	}
-	// An interrupted turn without a response is invalid if it has no response
-	// only when interrupted; this one declares a response, so switch to a normal
-	// completed turn for this capture.
-	req.Messages[0].TurnStatus = ""
 	receipt, err := svc.SaveMemoryCapture(ctx, "mem-1", req)
 	if err != nil {
 		t.Fatalf("SaveMemoryCapture: %+v", err)
 	}
-	var task entity.MemoryTask
-	if err := db.Where("memory_id = ?", "mem-1").Take(&task).Error; err != nil {
-		t.Fatalf("extraction task missing: %v", err)
-	}
-	if task.State != entity.MemoryTaskStatePending || task.Input["raw_source"] != true || task.Input["host"] != req.Host ||
-		task.Input["origin"] != memorypkg.OriginHook || task.Input["user_id"] != "user-1" ||
-		task.Input["agent_id"] != "dsh" || task.Input["session_id"] != "s-1" ||
-		memoryFloatParam(task.Input["source_version"], 0) != 1 {
-		t.Fatalf("task = %+v input=%+v", task, task.Input)
-	}
-
-	rawID, _ := parseMemoryRecordID(receipt.ID)
-	// Disable -> disabled; restore -> restored; forget -> forgotten. Versions advance.
-	var mem entity.Memory
-	if err := db.Where("id = ?", "mem-1").Take(&mem).Error; err != nil {
+	var tasks []entity.MemoryTask
+	if err := db.Where("memory_id = ?", "mem-1").Find(&tasks).Error; err != nil {
 		t.Fatal(err)
 	}
-	// Avoid updating the fake row's status changing visibility before ledger test:
-	// use transitionRawSource directly through the public message status path.
-	assertSourceState := func(step string, wantVersion int64, wantVisible, wantForgotten bool) {
-		t.Helper()
-		var source entity.MemoryRawSource
-		if err := db.Where("id = ?", memoryRawSourceID("mem-1", rawID)).Take(&source).Error; err != nil {
-			t.Fatal(err)
-		}
-		if source.Version != wantVersion || source.Visible != wantVisible || source.Forgotten != wantForgotten {
-			t.Fatalf("source after %s = %+v, want version=%d visible=%t forgotten=%t", step, source, wantVersion, wantVisible, wantForgotten)
+	var extractTask, vectorTask *entity.MemoryTask
+	for i := range tasks {
+		switch tasks[i].Kind {
+		case entity.MemoryTaskKindExtract:
+			extractTask = &tasks[i]
+		case entity.MemoryTaskKindVectorize:
+			vectorTask = &tasks[i]
 		}
 	}
+	if extractTask == nil || vectorTask == nil {
+		t.Fatalf("capture tasks = %+v, want independent extract and vectorize", tasks)
+	}
+	if extractTask.State != entity.MemoryTaskStatePending || extractTask.Input["raw_source"] != true || extractTask.Input["host"] != req.Host ||
+		extractTask.Input["origin"] != memorypkg.OriginHook || extractTask.Input["user_id"] != "user-1" ||
+		extractTask.Input["agent_id"] != "dsh" || extractTask.Input["session_id"] != "s-1" {
+		t.Fatalf("extract task = %+v input=%+v", extractTask, extractTask.Input)
+	}
+
+	for _, job := range tasks {
+		for _, key := range []string{"turns", "user_input", "agent_response"} {
+			if _, exists := job.Input[key]; exists {
+				t.Errorf("%s job copied %s from Raw", job.Kind, key)
+			}
+		}
+	}
+	rawID, _ := parseMemoryRecordID(receipt.ID)
+	rawDocID := memoryRawSourceID("mem-1", rawID)
+	var stored storedRawCapture
+	if decodeErr := json.Unmarshal([]byte(memoryStringParam(eng.rows[rawDocID]["raw_input_json"])), &stored); decodeErr != nil {
+		t.Fatal(decodeErr)
+	}
+	if stored.Origin != memorypkg.OriginHook || stored.Host != req.Host || len(stored.Turns) != 1 || len(stored.Turns[0].Execution) != 1 || stored.Turns[0].TurnStatus != memorypkg.TurnStatusInterrupted {
+		t.Fatal("Raw lost the interrupted turn's attribution or evidence")
+	}
+	// Ordinary status disable/restore and forget update the Raw document itself.
 	if ok, err := svc.UpdateMessageStatus(ctx, "mem-1", rawID, false); !ok || err != nil {
 		t.Fatalf("disable: ok=%t err=%v", ok, err)
 	}
-	assertSourceState("disable", 2, false, false)
+	if memoryRecordVisible(eng.rows[rawDocID]) {
+		t.Fatal("disabled Raw document remained visible")
+	}
+	if _, err := svc.GetMemoryRecord(ctx, "mem-1", receipt.ID); err == nil || err.Code != memorypkg.ErrNotFound {
+		t.Fatalf("disabled get err = %+v", err)
+	}
 	if ok, err := svc.UpdateMessageStatus(ctx, "mem-1", rawID, true); !ok || err != nil {
 		t.Fatalf("restore: ok=%t err=%v", ok, err)
 	}
-	assertSourceState("restore", 3, true, false)
+	if !memoryRecordVisible(eng.rows[rawDocID]) {
+		t.Fatal("restored Raw document stayed hidden")
+	}
 	if err := svc.ForgetMessage(ctx, "mem-1", rawID); err != nil {
 		t.Fatalf("forget: %v", err)
 	}
-	assertSourceState("forget", 4, false, true)
 	if _, err := svc.GetMemoryRecord(ctx, "mem-1", receipt.ID); err == nil || err.Code != memorypkg.ErrNotFound {
 		t.Fatalf("forgotten get err = %+v", err)
 	}
-	// The old extraction task must fail closed without calling any model.
+	if strings.TrimSpace(memoryStringParam(eng.rows[rawDocID]["forget_at"])) == "" {
+		t.Fatal("forget_at was not written to the Raw document")
+	}
+	// Both old extraction and vectorization tasks fail closed without a model
+	// call and without deleting the retained Raw body.
 	msgSvc := NewMemoryMessageService(svc)
-	_, runErr := msgSvc.HandleSaveToMemoryTask(ctx, task.TaskID, "worker")
-	if runErr == nil || !strings.Contains(runErr.Error(), "withdrawn") && !strings.Contains(runErr.Error(), "superseded") {
+	_, runErr := msgSvc.HandleSaveToMemoryTask(ctx, extractTask.TaskID, "worker")
+	if runErr == nil || !strings.Contains(runErr.Error(), "hidden") && !strings.Contains(runErr.Error(), "forgotten") && !strings.Contains(runErr.Error(), "Raw source") {
 		t.Fatalf("withdrawn task run err = %v", runErr)
 	}
 	var failed entity.MemoryTask
-	db.Where("task_id = ?", task.TaskID).Take(&failed)
+	if err := db.Where("task_id = ?", extractTask.TaskID).Take(&failed).Error; err != nil {
+		t.Fatal(err)
+	}
 	if failed.State != entity.MemoryTaskStateFailed {
-		t.Fatalf("task state after withdrawn source = %s (%s)", failed.State, failed.LastError)
+		t.Fatalf("extract task state after withdrawn source = %s (%s)", failed.State, failed.LastError)
+	}
+	if _, runErr := msgSvc.HandleSaveToMemoryTask(ctx, vectorTask.TaskID, "worker-vector"); runErr == nil {
+		t.Fatal("vectorize task succeeded on a forgotten Raw")
+	}
+	var failedVector entity.MemoryTask
+	if err := db.Where("task_id = ?", vectorTask.TaskID).Take(&failedVector).Error; err != nil {
+		t.Fatal(err)
+	}
+	if failedVector.State != entity.MemoryTaskStateFailed {
+		t.Fatalf("vectorize task state after withdrawn source = %s (%s)", failedVector.State, failedVector.LastError)
 	}
 	if len(eng.updates) == 0 {
 		t.Fatal("expected message status updates from disable/restore")
+	}
+}
+
+func TestMemoryCaptureInfinityRetryUsesMemoryTable(t *testing.T) {
+	_, svc, eng := setupMemoryCaptureTest(t, int64(dao.MemoryTypeRaw), "infinity")
+	req := &memorypkg.CaptureRequest{IdempotencyKey: "batch:retry", Host: "codex", AgentID: "a", SessionID: "s", Messages: []memorypkg.Turn{{UserInput: "x", AgentResponse: "y", ConversationAt: "2026-12-24T10:00:00Z"}}}
+	first, err := svc.SaveMemoryCapture(memoryOwnerCtx(), "mem-1", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := svc.SaveMemoryCapture(memoryOwnerCtx(), "mem-1", req)
+	if err != nil || !retry.Deduplicated || retry.ID != first.ID {
+		t.Fatalf("retry = %+v, err = %v", retry, err)
+	}
+	search := eng.captureSearch
+	if search == nil || !slices.Equal(search.IndexNames, []string{MemoryIndexName("user-1") + "_mem-1"}) {
+		t.Fatalf("unexpected capture search: %+v", search)
+	}
+	for _, field := range []string{"message_id", "memory_id", "message_type", "status", "forget_at", "capture_key", "payload_hash"} {
+		if !slices.Contains(search.SelectFields, field) {
+			t.Errorf("capture lookup missing %q", field)
+		}
 	}
 }
 
@@ -515,8 +584,6 @@ func TestAgentRawVectorSizeOfflineResolution(t *testing.T) {
 		t.Fatal("empty catalog accepted")
 	}
 }
-
-var _ = json.Marshal
 
 func TestMemoryCaptureFactsExtractionFromRawSource(t *testing.T) {
 	t.Setenv("ALLOW_ANY_HOST", "1")
@@ -560,11 +627,31 @@ func TestMemoryCaptureFactsExtractionFromRawSource(t *testing.T) {
 		t.Fatalf("SaveMemoryCapture: %+v", err)
 	}
 	var task entity.MemoryTask
-	if err := db.Where("memory_id = ?", "mem-1").Take(&task).Error; err != nil {
+	if err := db.Where("memory_id = ? AND kind = ?", "mem-1", entity.MemoryTaskKindExtract).Take(&task).Error; err != nil {
+		t.Fatal(err)
+	}
+	var vectorTask entity.MemoryTask
+	if err := db.Where("memory_id = ? AND kind = ?", "mem-1", entity.MemoryTaskKindVectorize).Take(&vectorTask).Error; err != nil {
 		t.Fatal(err)
 	}
 	msgSvc := NewMemoryMessageService(svc)
 	msgSvc.taskPublisher = &recordingTaskPublisher{}
+	// Running vectorize alone must not complete/extract Facts or touch the
+	// independent extract task.
+	if disposition, runErr := msgSvc.HandleSaveToMemoryTask(ctx, vectorTask.TaskID, "worker-vector"); runErr != nil || disposition != MemoryTaskAcknowledge {
+		t.Fatalf("vectorize task disposition=%v err=%v", disposition, runErr)
+	}
+	if err := db.Where("task_id = ?", task.TaskID).Take(&task).Error; err != nil {
+		t.Fatal(err)
+	}
+	if task.State != entity.MemoryTaskStatePending || task.AttemptCount != 0 {
+		t.Fatalf("vectorize changed extract task = %+v", task)
+	}
+	for _, row := range eng.rows {
+		if memoryStringParam(row["message_type"]) == "memory_facts" {
+			t.Fatalf("vectorize triggered Facts extraction: %+v", row)
+		}
+	}
 	disposition, runErr := msgSvc.HandleSaveToMemoryTask(ctx, task.TaskID, "worker-extract")
 	if runErr != nil || disposition != MemoryTaskAcknowledge {
 		t.Fatalf("HandleSaveToMemoryTask disposition=%v err=%v", disposition, runErr)
@@ -608,7 +695,7 @@ func TestMemoryCaptureFactsExtractionFromRawSource(t *testing.T) {
 	}
 }
 
-func TestAgentRawVectorReconcileSuccessRetryAndReservedRecovery(t *testing.T) {
+func TestMemoryCaptureVectorizeTaskSuccessRetryAndExhaustion(t *testing.T) {
 	t.Setenv("ALLOW_ANY_HOST", "1")
 	db, svc, eng := setupMemoryCaptureTest(t, int64(dao.MemoryTypeRaw), "elasticsearch")
 	failEmbed := false
@@ -651,15 +738,22 @@ func TestAgentRawVectorReconcileSuccessRetryAndReservedRecovery(t *testing.T) {
 	firstID, _ := parseMemoryRecordID(first.ID)
 	firstDocID := memoryRawSourceID("mem-1", firstID)
 	firstRow := cloneMemoryTestRow(eng.rows[firstDocID])
-	if err := svc.ReconcileRawVectors(ctx, 10); err != nil {
-		t.Fatalf("ReconcileRawVectors success: %v", err)
+	var vectorTask entity.MemoryTask
+	if err := db.Where("memory_id = ? AND kind = ?", "mem-1", entity.MemoryTaskKindVectorize).Take(&vectorTask).Error; err != nil {
+		t.Fatalf("vectorize task missing: %v", err)
 	}
-	var source entity.MemoryRawSource
-	if err := db.Where("id = ?", firstDocID).Take(&source).Error; err != nil || !source.VectorReady {
-		t.Fatalf("vector source after fill = %+v, err %v", source, err)
+	msgSvc := NewMemoryMessageService(svc)
+	msgSvc.taskPublisher = &recordingTaskPublisher{}
+	disposition, runErr := msgSvc.HandleSaveToMemoryTask(ctx, vectorTask.TaskID, "worker-vector")
+	if runErr != nil || disposition != MemoryTaskAcknowledge {
+		t.Fatalf("vectorize task disposition=%v err=%v", disposition, runErr)
+	}
+	var done entity.MemoryTask
+	if err := db.Where("task_id = ?", vectorTask.TaskID).Take(&done).Error; err != nil || done.State != entity.MemoryTaskStateCompleted {
+		t.Fatalf("vectorize task after success = %+v err=%v", done, err)
 	}
 	if memoryStringParam(eng.rows[firstDocID]["content"]) != memoryStringParam(firstRow["content"]) {
-		t.Fatal("vector backfill replaced raw content")
+		t.Fatal("vectorize replaced the Raw content")
 	}
 	foundVector := false
 	for _, update := range eng.updates {
@@ -668,10 +762,24 @@ func TestAgentRawVectorReconcileSuccessRetryAndReservedRecovery(t *testing.T) {
 		}
 	}
 	if !foundVector {
-		t.Fatal("vector column was not written onto the same raw document")
+		t.Fatal("vector column was not written onto the same Raw document")
+	}
+	var taskCount int64
+	db.Model(&entity.MemoryTask{}).Where("memory_id = ?", "mem-1").Count(&taskCount)
+	if taskCount != 1 {
+		t.Fatalf("raw-only capture tasks = %d, want one vectorize task", taskCount)
+	}
+	if again, againErr := svc.SaveMemoryCapture(ctx, "mem-1", mkReq("batch:vec-1", "first vector turn Kyoto")); againErr != nil || !again.Deduplicated || again.ID != first.ID {
+		t.Fatalf("replay = %+v err=%+v", again, againErr)
+	}
+	db.Model(&entity.MemoryTask{}).Where("memory_id = ?", "mem-1").Count(&taskCount)
+	if taskCount != 1 {
+		t.Fatalf("replay duplicated vectorize task: %d", taskCount)
 	}
 
-	// A failing embedding endpoint leaves the Raw readable and schedules retry.
+	// A failing embedding endpoint keeps the Raw readable, schedules a bounded
+	// retry on the vectorize task, and exhausts into a terminal failure without
+	// rewriting or deleting the Raw body.
 	failEmbed = true
 	second, err := svc.SaveMemoryCapture(ctx, "mem-1", mkReq("batch:vec-2", "second vector turn"))
 	if err != nil {
@@ -679,90 +787,122 @@ func TestAgentRawVectorReconcileSuccessRetryAndReservedRecovery(t *testing.T) {
 	}
 	secondID, _ := parseMemoryRecordID(second.ID)
 	secondDocID := memoryRawSourceID("mem-1", secondID)
-	if err := svc.ReconcileRawVectors(ctx, 10); err == nil {
-		t.Fatal("failing embedding endpoint did not surface reconciliation error")
+	var secondTask entity.MemoryTask
+	if err := db.Where("memory_id = ? AND source_id = ? AND kind = ?", "mem-1", secondID, entity.MemoryTaskKindVectorize).Take(&secondTask).Error; err != nil {
+		t.Fatal(err)
 	}
-	var retrySource entity.MemoryRawSource
-	if err := db.Where("id = ?", secondDocID).Take(&retrySource).Error; err != nil || retrySource.VectorReady || retrySource.NextVectorRetryAt == nil {
-		t.Fatalf("retry source = %+v, err %v", retrySource, err)
+	disposition, runErr = msgSvc.HandleSaveToMemoryTask(ctx, secondTask.TaskID, "worker-vector-fail")
+	if runErr == nil || disposition != MemoryTaskAcknowledge {
+		t.Fatalf("failing vectorize disposition=%v err=%v", disposition, runErr)
+	}
+	var retryTask entity.MemoryTask
+	if err := db.Where("task_id = ?", secondTask.TaskID).Take(&retryTask).Error; err != nil {
+		t.Fatal(err)
+	}
+	if retryTask.State != entity.MemoryTaskStatePending || retryTask.AttemptCount != 1 || retryTask.NextRetryAt == nil || retryTask.LastError == "" {
+		t.Fatalf("retry task = %+v", retryTask)
 	}
 	rec, getErr := svc.GetMemoryRecord(ctx, "mem-1", second.ID)
 	if getErr != nil || !strings.Contains(rec.Content, "second vector turn") {
 		t.Fatalf("raw unreadable while vector retry pending: %+v %+v", rec, getErr)
 	}
-
-	// Reserved operation with a durable Raw document is completed by the
-	// reconciler with the same Raw ID; a reservation without Raw rotates retry.
-	recoverID := int64(555001)
-	msg := MemoryMessage{
-		UserID: "user-1", AgentID: "codex", SessionID: "s-recover",
-		Origin: "hook", Host: "codex",
-		Turns: []MemoryTurn{{UserInput: "recover me", AgentResponse: "ok", CreatedAt: "2026-12-24 10:00:00"}},
+	if err := db.Model(&entity.MemoryTask{}).Where("task_id = ?", secondTask.TaskID).
+		Updates(map[string]any{"attempt_count": 9, "next_retry_at": nil}).Error; err != nil {
+		t.Fatal(err)
 	}
-	doc := buildCapturedRawMessage(recoverID, "mem-1", msg, 4096)
-	doc["raw_input_json"] = string(mustJSON(storedRawCapture{MemoryMessage: msg, VectorSize: 4096}))
-	recoverDocID := memoryRawSourceID("mem-1", recoverID)
-	eng.rows[recoverDocID] = doc
-	for _, op := range []entity.MemoryCaptureOperation{
-		{ID: "op-recover", MemoryID: "mem-1", PayloadHash: "hash", RawID: recoverID, State: "reserved"},
-		{ID: "op-missing", MemoryID: "mem-1", PayloadHash: "hash2", RawID: 555002, State: "reserved"},
-	} {
-		if err := db.Create(&op).Error; err != nil {
-			t.Fatal(err)
-		}
+	disposition, runErr = msgSvc.HandleSaveToMemoryTask(ctx, secondTask.TaskID, "worker-vector-final")
+	if runErr == nil || disposition != MemoryTaskAcknowledge {
+		t.Fatalf("exhausted vectorize disposition=%v err=%v", disposition, runErr)
 	}
-	_ = svc.ReconcileRawWrites(ctx, 10)
-	var recovered entity.MemoryCaptureOperation
-	if err := db.Where("id = ?", "op-recover").Take(&recovered).Error; err != nil || recovered.State != "saved" {
-		t.Fatalf("recovered operation = %+v, err %v", recovered, err)
+	var failedVector entity.MemoryTask
+	if err := db.Where("task_id = ?", secondTask.TaskID).Take(&failedVector).Error; err != nil || failedVector.State != entity.MemoryTaskStateFailed {
+		t.Fatalf("failed vectorize task = %+v err=%v", failedVector, err)
 	}
-	var recoveredSource entity.MemoryRawSource
-	if err := db.Where("id = ?", recoverDocID).Take(&recoveredSource).Error; err != nil || !recoveredSource.Visible || recoveredSource.Version != 1 {
-		t.Fatalf("recovered source = %+v, err %v", recoveredSource, err)
+	if got := memoryStringParam(eng.rows[secondDocID]["content"]); !strings.Contains(got, "second vector turn") {
+		t.Fatalf("Raw body lost after vector failure: %q", got)
 	}
-	var missing entity.MemoryCaptureOperation
-	if err := db.Where("id = ?", "op-missing").Take(&missing).Error; err != nil || missing.State != "reserved" || missing.NextCheckAt == nil {
-		t.Fatalf("missing doc reservation = %+v, err %v", missing, err)
+	beforeReplay := len(eng.rows)
+	if replay, replayErr := svc.SaveMemoryCapture(ctx, "mem-1", mkReq("batch:vec-2", "second vector turn")); replayErr != nil || !replay.Deduplicated || replay.ID != second.ID {
+		t.Fatalf("replay after exhaustion = %+v err=%+v", replay, replayErr)
+	}
+	if len(eng.rows) != beforeReplay {
+		t.Fatal("replay after vector exhaustion re-created Raw")
 	}
 }
 
-func TestMemoryCaptureRecoveryPreservesHostAndAttribution(t *testing.T) {
+func TestMemoryCaptureReplayRepairsMissingTasksAndKeyScopes(t *testing.T) {
 	db, svc, eng := setupMemoryCaptureTest(t, int64(dao.MemoryTypeRaw|dao.MemoryTypeFacts), "elasticsearch")
 	ctx := memoryOwnerCtx()
-	recoverID := int64(555101)
-	msg := MemoryMessage{
-		UserID: "user-1", AgentID: "dsh-agent", SessionID: "s-recover",
-		Origin: memorypkg.OriginHook, Host: memorypkg.HostDSH,
-		Turns: []MemoryTurn{{UserInput: "recover attribution", AgentResponse: "ok", CreatedAt: "2026-12-24 10:00:00"}},
-	}
-	doc := buildCapturedRawMessage(recoverID, "mem-1", msg, 4096)
-	doc["raw_input_json"] = string(mustJSON(storedRawCapture{MemoryMessage: msg, VectorSize: 4096}))
-	recoverDocID := memoryRawSourceID("mem-1", recoverID)
-	eng.rows[recoverDocID] = doc
-	if err := db.Create(&entity.MemoryCaptureOperation{
-		ID: "op-recover-attribution", MemoryID: "mem-1", PayloadHash: "hash", RawID: recoverID, State: "reserved",
-	}).Error; err != nil {
+	var secondMemory entity.Memory
+	if err := db.Where("id = ?", "mem-1").Take(&secondMemory).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.ReconcileRawWrites(ctx, 10); err != nil {
-		t.Fatalf("ReconcileRawWrites: %v", err)
+	secondMemory.ID = "mem-2"
+	secondMemory.Name = "second"
+	if err := db.Create(&secondMemory).Error; err != nil {
+		t.Fatal(err)
 	}
-	var task entity.MemoryTask
-	if err := db.Where("memory_id = ? AND source_id = ?", "mem-1", recoverID).Take(&task).Error; err != nil {
-		t.Fatalf("recovered task missing: %v", err)
+	req := &memorypkg.CaptureRequest{
+		IdempotencyKey: "batch:repair", Host: "codex", AgentID: "codex", SessionID: "s-repair",
+		Messages: []memorypkg.Turn{{UserInput: "repair tasks", AgentResponse: "ok", ConversationAt: "2026-12-24T10:00:00Z"}},
 	}
-	if task.State != entity.MemoryTaskStatePending ||
-		task.Input["host"] != memorypkg.HostDSH ||
-		task.Input["origin"] != memorypkg.OriginHook ||
-		task.Input["user_id"] != "user-1" ||
-		task.Input["agent_id"] != "dsh-agent" ||
-		task.Input["session_id"] != "s-recover" {
-		t.Fatalf("recovered task input lost attribution: %+v", task.Input)
+	first, err := svc.SaveMemoryCapture(ctx, "mem-1", req)
+	if err != nil {
+		t.Fatalf("SaveMemoryCapture: %+v", err)
 	}
+	if err := db.Where("memory_id = ?", "mem-1").Delete(&entity.MemoryTask{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	beforeRows := len(eng.rows)
+	replayed, replayErr := svc.SaveMemoryCapture(ctx, "mem-1", req)
+	if replayErr != nil || !replayed.Deduplicated || replayed.ID != first.ID {
+		t.Fatalf("replay repair = %+v err=%+v", replayed, replayErr)
+	}
+	if len(eng.rows) != beforeRows {
+		t.Fatalf("replay repair changed Raw rows: %d -> %d", beforeRows, len(eng.rows))
+	}
+	var tasks []entity.MemoryTask
+	if err := db.Where("memory_id = ? AND source_id = ?", "mem-1", mustParseRawID(t, first.ID)).Order("kind").Find(&tasks).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != 2 || tasks[0].Kind != entity.MemoryTaskKindExtract || tasks[1].Kind != entity.MemoryTaskKindVectorize {
+		t.Fatalf("repaired tasks = %+v", tasks)
+	}
+	// Same external key in another memory is scoped by target memory and yields
+	// an independent Raw document with its own capture_key.
+	second, err := svc.SaveMemoryCapture(ctx, "mem-2", req)
+	if err != nil || second.ID == first.ID || second.Deduplicated {
+		t.Fatalf("second memory capture = %+v err=%+v", second, err)
+	}
+	firstDoc, secondDoc := eng.rows[memoryRawSourceID("mem-1", mustParseRawID(t, first.ID))], eng.rows[memoryRawSourceID("mem-2", mustParseRawID(t, second.ID))]
+	if memoryStringParam(firstDoc["capture_key"]) == "" || memoryStringParam(firstDoc["capture_key"]) == memoryStringParam(secondDoc["capture_key"]) {
+		t.Fatalf("capture keys not scoped by memory: %q vs %q", firstDoc["capture_key"], secondDoc["capture_key"])
+	}
+	// Replaying onto a disabled Raw is refused without resurrecting or adding a
+	// duplicate document.
+	if ok, err := svc.UpdateMessageStatus(ctx, "mem-1", mustParseRawID(t, first.ID), false); !ok || err != nil {
+		t.Fatalf("disable: ok=%t err=%v", ok, err)
+	}
+	rowsBefore := len(eng.rows)
+	if _, err := svc.SaveMemoryCapture(ctx, "mem-1", req); err == nil || err.Code != memorypkg.ErrNotFound {
+		t.Fatalf("disabled replay err = %+v", err)
+	}
+	if len(eng.rows) != rowsBefore {
+		t.Fatal("disabled replay re-created Raw")
+	}
+}
+
+func mustParseRawID(t *testing.T, raw string) int64 {
+	t.Helper()
+	id, ok := parseMemoryRecordID(raw)
+	if !ok {
+		t.Fatalf("invalid raw id %q", raw)
+	}
+	return id
 }
 
 func TestMemoryRetrieveHostOfflineRawVisibilityAndFactsDisabled(t *testing.T) {
-	db, svc, eng := setupMemoryCaptureTest(t, int64(dao.MemoryTypeRaw), "elasticsearch")
+	_, svc, eng := setupMemoryCaptureTest(t, int64(dao.MemoryTypeRaw), "elasticsearch")
 	ctx := memoryOwnerCtx()
 	mk := func(key, host, text string) *memorypkg.CaptureRequest {
 		return &memorypkg.CaptureRequest{
@@ -792,35 +932,32 @@ func TestMemoryRetrieveHostOfflineRawVisibilityAndFactsDisabled(t *testing.T) {
 	if err != nil || code != common.CodeSuccess || len(recent) != 1 || memoryRecordIDString(recent[0], 0) != workbuddy.ID {
 		t.Fatalf("empty-query recent host filter rows=%v code=%v err=%v", recent, code, err)
 	}
-	// The authoritative Raw visibility ledger hides a withdrawn source even
-	// before its search projection catches up.
+	// Normal document status/forget fields hide withdrawn Raw rows.
 	codexID, _ := parseMemoryRecordID(codex.ID)
-	if err := db.Model(&entity.MemoryRawSource{}).
-		Where("id = ?", memoryRawSourceID("mem-1", codexID)).
-		Updates(map[string]any{"visible": false, "version": 2}).Error; err != nil {
-		t.Fatal(err)
+	if ok, err := svc.UpdateMessageStatus(ctx, "mem-1", codexID, false); !ok || err != nil {
+		t.Fatalf("disable raw: ok=%t err=%v", ok, err)
 	}
 	allRecent, code, err := svc.Retrieve(ctx, "mem-1", MemoryRetrieveRequest{
 		Types: []string{memorypkg.MessageTypeRaw}, Limit: 10,
 	})
 	if err != nil || code != common.CodeSuccess || len(allRecent) != 1 {
-		t.Fatalf("ledger-hidden raw remained searchable: rows=%v code=%v err=%v", allRecent, code, err)
+		t.Fatalf("disabled raw remained searchable: rows=%v code=%v err=%v", allRecent, code, err)
 	}
 	if _, code, err := svc.Retrieve(ctx, "mem-1", MemoryRetrieveRequest{
 		Types: []string{memorypkg.MessageTypeRaw}, Limit: 10,
 	}); err != nil || code != common.CodeSuccess {
-		t.Fatalf("retrieve after ledger hide code=%v err=%v", code, err)
+		t.Fatalf("retrieve after disable code=%v err=%v", code, err)
 	}
 	if _, code, err := svc.Retrieve(ctx, "mem-1", MemoryRetrieveRequest{
 		Types: []string{memorypkg.MessageTypeFacts, memorypkg.MessageTypeObservation}, Limit: 10,
 	}); err == nil || code != common.CodeConflict || !strings.Contains(err.Error(), "Facts pipeline is disabled") {
 		t.Fatalf("facts-disabled retrieve code=%v err=%v", code, err)
 	}
-	// Hidden hook Raw content is not readable; ordinary memory rows keep the
-	// existing content behavior and never expose raw_input_json.
-	if _, hiddenErr := svc.GetMessageContent(ctx, "mem-1", codexID); hiddenErr == nil {
-		t.Fatal("ledger-hidden raw content was readable")
+	if _, getErr := svc.GetMemoryRecord(ctx, "mem-1", codex.ID); getErr == nil || getErr.Code != memorypkg.ErrNotFound {
+		t.Fatalf("disabled raw record get err = %+v", getErr)
 	}
+	// GetMessageContent keeps ordinary content behavior and never exposes
+	// raw_input_json, even for a row carrying forget_at.
 	ordinaryID := int64(999)
 	eng.rows[memoryRawSourceID("mem-1", ordinaryID)] = map[string]any{
 		"message_id": ordinaryID, "message_type": "raw", "content": "ordinary content",
@@ -838,21 +975,24 @@ func TestMemoryRetrieveHostOfflineRawVisibilityAndFactsDisabled(t *testing.T) {
 	if getErr != nil || memoryStringParam(content["content"]) == "" {
 		t.Fatalf("visible hook content read = %v, err %v", content, getErr)
 	}
-	if _, leaked := content["raw_input_json"]; leaked {
-		t.Fatalf("hook content response leaked raw_input_json: %v", content)
+	for _, field := range []string{"raw_input_json", "capture_key", "payload_hash"} {
+		if _, leaked := content[field]; leaked {
+			t.Errorf("hook content response leaked %s", field)
+		}
 	}
 }
 
 func TestMemoryRetrieveVisibleRawPages(t *testing.T) {
-	db, svc, eng := setupMemoryCaptureTest(t, int64(dao.MemoryTypeRaw), "elasticsearch")
+	_, svc, eng := setupMemoryCaptureTest(t, int64(dao.MemoryTypeRaw), "elasticsearch")
 	ctx := memoryOwnerCtx()
 	for id := int64(1); id <= 4; id++ {
 		key := memoryRawSourceID("mem-1", id)
 		eng.rows[key] = map[string]any{"message_id": id, "message_type": "raw", "memory_id": "mem-1", "status": true, "content": "meeting " + key, "valid_at": "2026-12-24 10:00:00"}
-		if id >= 3 {
-			if err := db.Create(&entity.MemoryRawSource{ID: key, MemoryID: "mem-1", RawID: id, Version: 2, Visible: id == 3, Forgotten: id == 3}).Error; err != nil {
-				t.Fatal(err)
-			}
+		if id == 3 {
+			eng.rows[key]["status"] = false
+		}
+		if id == 4 {
+			eng.rows[key]["forget_at"] = "2026-12-24 10:00:00"
 		}
 	}
 	bm25 := "bm25"
@@ -886,15 +1026,14 @@ func TestMemoryRetrieveVisibleRawPages(t *testing.T) {
 }
 
 func TestMemoryObservationSourcesOnRetrieveAndRead(t *testing.T) {
-	db, svc, eng := setupMemoryCaptureTest(t, int64(dao.MemoryTypeRaw|dao.MemoryTypeFacts), "elasticsearch")
+	_, svc, eng := setupMemoryCaptureTest(t, int64(dao.MemoryTypeRaw|dao.MemoryTypeFacts), "elasticsearch")
 	ctx := memoryOwnerCtx()
 	eng.rows["mem-1_20"] = map[string]any{"memory_id": "mem-1", "message_id": 20, "message_type": "observation", "status": true, "content": "meeting", "meta": `{"source_ids":[11,12]}`}
 	for _, id := range []int64{11, 12} {
 		eng.rows[memoryRawSourceID("mem-1", id)] = map[string]any{"memory_id": "mem-1", "message_id": id, "message_type": "memory_facts", "status": true, "source_id": id - 10, "content": "decision"}
 	}
-	if err := db.Create(&entity.MemoryRawSource{ID: "mem-1_2", MemoryID: "mem-1", RawID: 2, Version: 2, Forgotten: true}).Error; err != nil {
-		t.Fatal(err)
-	}
+	eng.rows["mem-1_1"] = map[string]any{"memory_id": "mem-1", "message_id": 1, "message_type": "raw", "status": true, "content": "visible raw"}
+	eng.rows["mem-1_2"] = map[string]any{"memory_id": "mem-1", "message_id": 2, "message_type": "raw", "status": true, "forget_at": "2026-12-24 10:00:00", "content": "forgotten raw"}
 	check := func(row map[string]any) {
 		t.Helper()
 		data, err := json.Marshal(row)
@@ -956,20 +1095,10 @@ func TestMemoryRawVisibilityQueryCount(t *testing.T) {
 			if err != nil || len(rows) != limit {
 				t.Fatalf("%s limit %d: got %d rows, err=%v", kind, limit, len(rows), err)
 			}
-			var lookups, checks int
 			for _, stmt := range capture.sqls {
-				if !strings.Contains(stmt, "memory_raw_source") {
-					continue
+				if strings.Contains(stmt, "memory_raw_source") || strings.Contains(stmt, "memory_capture_operation") {
+					t.Fatalf("legacy capture ledger query remained: %v", capture.sqls)
 				}
-				if strings.Contains(stmt, "sqlite_master") {
-					checks++
-				} else {
-					lookups++
-				}
-			}
-			t.Logf("%s limit %d: %d schema checks, %d ledger reads", kind, limit, checks, lookups)
-			if checks > 1 || lookups != 1 {
-				t.Fatalf("unexpected ledger queries: %v", capture.sqls)
 			}
 		}
 	}

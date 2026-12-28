@@ -474,3 +474,25 @@ func TestRefreshChunkIndex(t *testing.T) {
 	}
 
 }
+
+func TestMemoryCaptureIdempotencyMappingColumns(t *testing.T) {
+	extra := esoscommon.MemoryMessageExtraProperties()
+	capture, ok := extra["capture_key"].(map[string]interface{})
+	if !ok || capture["type"] != "keyword" || capture["index"] == false {
+		t.Fatalf("capture_key property = %#v, want indexed keyword", extra["capture_key"])
+	}
+	hash, ok := extra["payload_hash"].(map[string]interface{})
+	if !ok || hash["type"] != "keyword" || hash["index"] != false {
+		t.Fatalf("payload_hash property = %#v, want non-indexed keyword", extra["payload_hash"])
+	}
+	mapping := esoscommon.GetMemoryMessageMapping(128, esoscommon.ESVectorField)
+	properties, _ := mapping["mappings"].(map[string]interface{})["properties"].(map[string]interface{})
+	for _, field := range []string{"capture_key", "payload_hash"} {
+		if _, ok := properties[field]; !ok {
+			t.Fatalf("factory memory mapping missing %s", field)
+		}
+	}
+	if got := esoscommon.MapMemoryMessageESField("capture_key", false); got != "capture_key" {
+		t.Fatalf("capture_key filter field mapped to %q", got)
+	}
+}
