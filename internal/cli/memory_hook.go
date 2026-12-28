@@ -29,50 +29,7 @@ import (
 
 const agentReminderText = "RAGFlow Memory is available for this session. Use memory_search_facts for extracted facts and observations, memory_search_messages for raw conversation records, and memory_read_record to read a complete record. Repeat the recall after compaction."
 
-func runMemoryHookCLI(args []string, explicitConfigPath string, hasExplicitConfig bool, stdout, stderr io.Writer, env MemoryCLIEnv) int {
-	host := memorypkg.HostCodex
-	for i := 0; i < len(args); i++ {
-		name, val, hasInline := strings.Cut(args[i], "=")
-		nextVal := func() (string, bool) {
-			if hasInline {
-				return val, true
-			}
-			if i+1 >= len(args) {
-				return "", false
-			}
-			i++
-			return args[i], true
-		}
-		switch name {
-		case "--help", "-h":
-			printMemoryAgentCLIUsage(stdout)
-			return 0
-		case "--host":
-			v, ok := nextVal()
-			if !ok || strings.TrimSpace(v) == "" {
-				fmt.Fprintln(stderr, "Error: --host requires a value.")
-				return 2
-			}
-			canonical, hostErr := memorypkg.NormalizeHost(v)
-			if hostErr != nil {
-				fmt.Fprintln(stderr, "Error: "+hostErr.Message)
-				return 2
-			}
-			host = canonical
-		case "--config":
-			v, ok := nextVal()
-			if !ok {
-				fmt.Fprintln(stderr, "Error: --config requires a file path.")
-				return 2
-			}
-			explicitConfigPath = v
-			hasExplicitConfig = true
-		default:
-			fmt.Fprintf(stderr, "Error: unknown hook flag %q.\n", name)
-			return 2
-		}
-	}
-
+func runMemoryCaptureCLI(host, explicitConfigPath string, hasExplicitConfig bool, stdout, stderr io.Writer, env MemoryCLIEnv) int {
 	raw, err := io.ReadAll(io.LimitReader(env.Stdin, 4<<20))
 	if err != nil {
 		fmt.Fprintf(stderr, "Warning: failed to read hook event: %s\n", memorypkg.RedactDiagnostic(err.Error()))
@@ -109,7 +66,7 @@ func runMemoryHookCLI(args []string, explicitConfigPath string, hasExplicitConfi
 		return 0
 	}
 	store := memorypkg.OpenSpoolStore(stateDir)
-	if err := ensurePrivateDir(filepath.Join(stateDir, "spool")); err != nil {
+	if err := memorypkg.EnsurePrivateDir(filepath.Join(stateDir, "spool")); err != nil {
 		fmt.Fprintf(stderr, "Warning: failed to prepare local memory spool: %s\n", memorypkg.RedactDiagnostic(err.Error()))
 		fmt.Fprintln(stdout, "{}")
 		return 0
@@ -129,7 +86,7 @@ func runMemoryHookCLI(args []string, explicitConfigPath string, hasExplicitConfi
 		fmt.Fprintln(stdout, "{}")
 		return 0
 	}
-	// Hooks are strictly local: no HTTP request, no scheduler wake, no CLI
+	// Hooks are strictly local: no HTTP request or CLI
 	// background flush. Desktop owns scanning and delivery.
 	if reminder != "" && ev.HookEventName == memorypkg.EventUserPrompt {
 		out := map[string]any{
@@ -155,7 +112,7 @@ func handleSpoolHookEvent(store *memorypkg.SpoolStore, cfg *memorypkg.FileConfig
 	if sessionID == "" {
 		return "", nil
 	}
-	_, _ = store.PruneSnapshots(now)
+	_ = store.PruneSnapshots(now)
 	subagentInternal := strings.TrimSpace(ev.AgentID) != "" &&
 		ev.HookEventName != memorypkg.EventSubagentStart && ev.HookEventName != memorypkg.EventSubagentStop
 
@@ -183,7 +140,7 @@ func handleSpoolHookEvent(store *memorypkg.SpoolStore, cfg *memorypkg.FileConfig
 		if !subagentInternal {
 			_ = store.ClearSessionEnded(host, sessionID)
 			if ev.Source == "compact" && target.ReadEnabled() && memoryID != "" {
-				if err := markSpoolCompacted(store, host, sessionKeyMemory, sessionID, now); err != nil {
+				if err := markSpoolCompacted(store, host, sessionKeyMemory, sessionID); err != nil {
 					return "", err
 				}
 			}
@@ -191,7 +148,7 @@ func handleSpoolHookEvent(store *memorypkg.SpoolStore, cfg *memorypkg.FileConfig
 		return "", nil
 	case memorypkg.EventPreCompact, memorypkg.EventPostCompact:
 		if !subagentInternal && target.ReadEnabled() && memoryID != "" {
-			if err := markSpoolCompacted(store, host, sessionKeyMemory, sessionID, now); err != nil {
+			if err := markSpoolCompacted(store, host, sessionKeyMemory, sessionID); err != nil {
 				return "", err
 			}
 		}
@@ -233,13 +190,12 @@ func handleSpoolHookEvent(store *memorypkg.SpoolStore, cfg *memorypkg.FileConfig
 	}
 }
 
-func markSpoolCompacted(store *memorypkg.SpoolStore, host, memoryID, sessionID string, now time.Time) error {
+func markSpoolCompacted(store *memorypkg.SpoolStore, host, memoryID, sessionID string) error {
 	sess, err := store.LoadSession(host, memoryID, sessionID)
 	if err != nil {
 		return err
 	}
 	sess.CompactedPending = true
-	sess.UpdatedAt = now
 	return store.SaveSession(sess)
 }
 
@@ -307,10 +263,6 @@ func handleSpoolHookPrompt(store *memorypkg.SpoolStore, cfg *memorypkg.FileConfi
 	if explicitTurnID != "" && sess.TurnCount < len(sess.SeenTurns) {
 		sess.TurnCount = len(sess.SeenTurns)
 	}
-	if reminder != "" {
-		sess.LastRemindedTurn = turnID
-	}
-	sess.UpdatedAt = now
 	if target.ReadEnabled() && strings.TrimSpace(target.MemoryID) != "" {
 		if err := store.SaveSession(sess); err != nil {
 			return "", err
@@ -330,17 +282,14 @@ func handleSpoolHookPrompt(store *memorypkg.SpoolStore, cfg *memorypkg.FileConfi
 	}
 	conversationAt := hookConversationAt(ev.Timestamp, now)
 	snapshot := memorypkg.SpoolSnapshot{
-		Version:        memorypkg.SpoolVersion,
 		TurnID:         turnID,
 		Target:         hookSpoolTarget(cfg, target, host, agentID, userID, identity),
-		Host:           host,
 		SessionID:      sessionID,
 		ConversationAt: conversationAt,
 		Prompt:         prompt,
 		Attachments:    attachments,
 		CWD:            strings.TrimSpace(ev.CWD),
 		CreatedAt:      now,
-		ExpiresAt:      now.Add(memorypkg.SpoolSnapshotMaxAge),
 	}
 	if _, err := store.SaveSnapshot(snapshot); err != nil {
 		return "", err
@@ -394,10 +343,10 @@ func handleSpoolHookCompletion(store *memorypkg.SpoolStore, cfg *memorypkg.FileC
 	}
 	turnID := snapshot.TurnID
 	cleanup := func() {
-		_ = store.DeleteSnapshot(snapshot.Host, snapshot.SessionID, snapshot.TurnID)
-		markSpoolTurnCompleted(store, snapshot, now)
+		_ = store.DeleteSnapshot(snapshot.Target.Host, snapshot.SessionID, snapshot.TurnID)
+		markSpoolTurnCompleted(store, snapshot)
 	}
-	if !snapshot.ExpiresAt.IsZero() && now.After(snapshot.ExpiresAt) {
+	if snapshot.Expired(now) {
 		cleanup()
 		return nil
 	}
@@ -436,13 +385,7 @@ func handleSpoolHookCompletion(store *memorypkg.SpoolStore, cfg *memorypkg.FileC
 				progress = redactProgress(evidence.Progress)
 			}
 			if len(ev.ToolCalls) == 0 {
-				for _, call := range evidence.ToolCalls {
-					calls := memorypkg.ExtractExecution(memorypkg.ToolEvent{
-						Host: host, CWD: cwd, ToolName: call.Name, ToolInput: call.Input,
-						ToolResult: call.Output, IsError: call.IsError, ResultMissing: call.Missing,
-					})
-					rawExecution = append(rawExecution, calls...)
-				}
+				rawExecution = append(rawExecution, hookToolExecution(evidence.ToolCalls, host, cwd)...)
 			}
 			if evidence.Aborted {
 				interrupted = true
@@ -473,18 +416,12 @@ func handleSpoolHookCompletion(store *memorypkg.SpoolStore, cfg *memorypkg.FileC
 		turn.TurnStatus = memorypkg.TurnStatusCompleted
 	}
 	turn = memorypkg.RedactTurn(turn)
-	if err := memorypkg.ValidateTurn(turn, 0); err != nil {
-		cleanup()
-		return nil
-	}
 	spoolTurn := memorypkg.SpoolTurn{
-		Version:        memorypkg.SpoolVersion,
-		TurnID:         turnID,
-		Target:         snapshot.Target,
-		Source:         memorypkg.SpoolSource{Host: host, SessionID: sessionID, AgentID: snapshot.Target.AgentID, UserID: snapshot.Target.UserID},
-		ConversationAt: conversationAt,
-		CompletedAt:    now,
-		Turn:           turn,
+		TurnID:      turnID,
+		Target:      snapshot.Target,
+		SessionID:   sessionID,
+		CompletedAt: now,
+		Turn:        turn,
 	}
 	maxBytes := int64(memorypkg.DefaultQueueMaxBytes)
 	if cfg != nil && cfg.QueueMaxBytes > 0 {
@@ -495,27 +432,31 @@ func handleSpoolHookCompletion(store *memorypkg.SpoolStore, cfg *memorypkg.FileC
 	return err
 }
 
-func markSpoolTurnCompleted(store *memorypkg.SpoolStore, snapshot *memorypkg.SpoolSnapshot, now time.Time) {
+func markSpoolTurnCompleted(store *memorypkg.SpoolStore, snapshot *memorypkg.SpoolSnapshot) {
 	if snapshot == nil {
 		return
 	}
-	sess, err := store.LoadSession(snapshot.Host, snapshot.Target.MemoryID, snapshot.SessionID)
+	sess, err := store.LoadSession(snapshot.Target.Host, snapshot.Target.MemoryID, snapshot.SessionID)
 	if err != nil {
 		return
 	}
 	sess.CompletedTurns[snapshot.TurnID] = true
-	sess.UpdatedAt = now
 	_ = store.SaveSession(sess)
 }
 
-func hookEventExecution(ev *memorypkg.Event, host, cwd string) []memorypkg.ExecutionItem {
+func hookToolExecution(calls []memorypkg.EventToolCall, host, cwd string) []memorypkg.ExecutionItem {
 	var out []memorypkg.ExecutionItem
-	for _, call := range ev.ToolCalls {
+	for _, call := range calls {
 		out = append(out, memorypkg.ExtractExecution(memorypkg.ToolEvent{
 			Host: host, CWD: cwd, ToolName: call.ToolName, ToolInput: call.ToolInput,
 			ToolResult: call.ToolResponse, IsError: call.IsError, ResultMissing: call.ResultMissing,
 		})...)
 	}
+	return out
+}
+
+func hookEventExecution(ev *memorypkg.Event, host, cwd string) []memorypkg.ExecutionItem {
+	out := hookToolExecution(ev.ToolCalls, host, cwd)
 	for _, sub := range ev.Subagents {
 		status := strings.TrimSpace(sub.Status)
 		if status == "" {

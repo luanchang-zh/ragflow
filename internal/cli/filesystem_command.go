@@ -35,6 +35,10 @@ func (c *CLI) ExecuteFilesystemCommand(commandCount int, cmd *Command) (Response
 	}
 
 	rawInput, _ := cmd.Params["command"].(string)
+	return c.executeFilesystemCaptured(parseFilesystemArgs(rawInput))
+}
+
+func (c *CLI) executeFilesystemCaptured(args []string) (ResponseIf, error) {
 
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -55,7 +59,7 @@ func (c *CLI) ExecuteFilesystemCommand(commandCount int, cmd *Command) (Response
 		copyErrCh <- copyErr
 	}()
 
-	execErr := c.executeFilesystemInner(rawInput)
+	execErr := c.executeFilesystemArgList(args)
 	_ = w.Close() // signal EOF to reader goroutine
 	copyErr := <-copyErrCh
 	if copyErr != nil {
@@ -68,10 +72,11 @@ func (c *CLI) ExecuteFilesystemCommand(commandCount int, cmd *Command) (Response
 // It is called by executeFilesystem which captures the stdout output.
 func (c *CLI) executeFilesystemInner(input string) error {
 	// Parse input into arguments
-	var args []string
 	// Interactive mode: parse input
-	args = parseFilesystemArgs(input)
+	return c.executeFilesystemArgList(parseFilesystemArgs(input))
+}
 
+func (c *CLI) executeFilesystemArgList(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("no command provided")
 	}
@@ -175,6 +180,9 @@ func (c *CLI) executeFilesystemInner(input string) error {
 		if len(cmdArgs) == 0 {
 			return fmt.Errorf("cat requires a path argument")
 		}
+		if len(cmdArgs) > 1 {
+			return fmt.Errorf("unexpected argument: %s", cmdArgs[1])
+		}
 		// Handle cat command directly since it returns []byte, not *Result
 		content, err := c.ContextEngine.Cat(context.Background(), cmdArgs[0])
 		if err != nil {
@@ -182,7 +190,9 @@ func (c *CLI) executeFilesystemInner(input string) error {
 		}
 		if content == nil || len(content) == 0 {
 			fmt.Println("(empty file)")
-		} else if isBinaryContent(content) {
+			return nil
+		}
+		if isBinaryContent(content) {
 			return fmt.Errorf("cannot display binary file content")
 		}
 
@@ -572,6 +582,7 @@ func parseSearchCommandArgs(args []string) (*SearchCommandOptions, error) {
 
 	// Parse arguments
 	// Format: search <query> [path] [-n number]
+	querySet := false
 	i := 0
 	for i < len(args) {
 		arg := args[i]
@@ -582,7 +593,7 @@ func parseSearchCommandArgs(args []string) (*SearchCommandOptions, error) {
 				return nil, fmt.Errorf("missing value for %s flag", arg)
 			}
 			topK, err := strconv.Atoi(args[i+1])
-			if err != nil {
+			if err != nil || topK < 1 {
 				return nil, fmt.Errorf("invalid number value: %s", args[i+1])
 			}
 			opts.TopK = topK
@@ -596,16 +607,19 @@ func parseSearchCommandArgs(args []string) (*SearchCommandOptions, error) {
 		}
 
 		// Non-flag arguments: first is query, second is path
-		if opts.Query == "" {
+		if !querySet {
 			opts.Query = arg
+			querySet = true
 		} else if len(opts.Dirs) == 0 {
 			opts.Dirs = append(opts.Dirs, arg)
+		} else {
+			return nil, fmt.Errorf("unexpected argument: %s", arg)
 		}
 		i++
 	}
 
 	// Validate required parameters
-	if opts.Query == "" {
+	if !querySet || opts.Query == "" {
 		return nil, fmt.Errorf("query is required")
 	}
 
@@ -625,7 +639,7 @@ List contents of a path in the context filesystem.
 
 Arguments:
   [path]                 Path to list (default: root - shows all providers and folders)
-                         Examples: datasets, datasets/kb1, myfolder
+                         Examples: datasets, datasets/kb1, memories, memories/<id>, myfolder
 
 Options:
   -n, --limit <number>   Maximum number of items to display (default: 10)
@@ -636,6 +650,9 @@ Examples:
   ls                          # List root (all providers and file_manager folders)
   ls datasets                 # List all datasets
   ls datasets/kb1             # List files in kb1 dataset (default 10 items)
+  ls memories                 # List accessible memories
+  ls memories/mem-1           # List facts and sessions for mem-1
+  ls memories/mem-1/facts     # List facts and observations
   ls myfolder                 # List files in file_manager folder 'myfolder'
   ls -n 5                     # List 5 items at root
 `
@@ -659,6 +676,7 @@ func parseListCommandArgs(args []string) (*ListCommandOptions, error) {
 	}
 
 	// Parse arguments
+	pathSet := false
 	i := 0
 	for i < len(args) {
 		arg := args[i]
@@ -669,7 +687,7 @@ func parseListCommandArgs(args []string) (*ListCommandOptions, error) {
 				return nil, fmt.Errorf("missing value for %s flag", arg)
 			}
 			limit, err := strconv.Atoi(args[i+1])
-			if err != nil {
+			if err != nil || limit < 1 {
 				return nil, fmt.Errorf("invalid limit value: %s", args[i+1])
 			}
 			opts.Limit = limit
@@ -677,7 +695,11 @@ func parseListCommandArgs(args []string) (*ListCommandOptions, error) {
 		default:
 			// If it doesn't start with -, treat as path
 			if !strings.HasPrefix(arg, "-") {
+				if pathSet {
+					return nil, fmt.Errorf("unexpected argument: %s", arg)
+				}
 				opts.Path = arg
+				pathSet = true
 			} else {
 				return nil, fmt.Errorf("unknown flag: %s", arg)
 			}

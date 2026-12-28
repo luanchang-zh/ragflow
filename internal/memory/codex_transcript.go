@@ -34,19 +34,9 @@ type CodexTurnEvidence struct {
 	UserInput         string
 	AssistantResponse string
 	Progress          []string
-	ToolCalls         []CodexToolCallEvidence
+	ToolCalls         []EventToolCall
 	Completed         bool
 	Aborted           bool
-	Reason            string
-}
-
-type CodexToolCallEvidence struct {
-	CallID  string
-	Name    string
-	Input   map[string]any
-	Output  any
-	IsError bool
-	Missing bool
 }
 
 // ResolveTrustedTranscriptPath resolves a host-provided transcript path and
@@ -168,7 +158,7 @@ func ReadCodexTurnEvidence(path, turnID string) (*CodexTurnEvidence, error) {
 	}
 	var assistants []assistantEntry
 	var toolOrder []string
-	tools := map[string]*CodexToolCallEvidence{}
+	tools := map[string]*EventToolCall{}
 	addTool := func(id, name string, input map[string]any, output any, isError, hasOutput bool) {
 		id = strings.TrimSpace(id)
 		if id == "" {
@@ -176,20 +166,20 @@ func ReadCodexTurnEvidence(path, turnID string) (*CodexTurnEvidence, error) {
 		}
 		existing := tools[id]
 		if existing == nil {
-			existing = &CodexToolCallEvidence{CallID: id, Missing: true}
+			existing = &EventToolCall{ToolUseID: id, ResultMissing: true}
 			tools[id] = existing
 			toolOrder = append(toolOrder, id)
 		}
-		if name != "" && existing.Name == "" {
-			existing.Name = name
+		if name != "" && existing.ToolName == "" {
+			existing.ToolName = name
 		}
-		if input != nil && existing.Input == nil {
-			existing.Input = input
+		if input != nil && existing.ToolInput == nil {
+			existing.ToolInput = input
 		}
 		if hasOutput {
-			existing.Output = output
+			existing.ToolResponse = output
 			existing.IsError = existing.IsError || isError || toolResponseIsError(output) || codexOutputFailed(output)
-			existing.Missing = false
+			existing.ResultMissing = false
 		} else if isError {
 			existing.IsError = true
 		}
@@ -208,7 +198,6 @@ func ReadCodexTurnEvidence(path, turnID string) (*CodexTurnEvidence, error) {
 			}
 		case isCodexTaskAborted(eventType):
 			evidence.Aborted = true
-			evidence.Reason = firstString(payload, "reason", "error", "message")
 		case eventType == "user_message":
 			if msg := firstString(payload, "message", "text"); msg != "" && !isInjectedCodexText(msg) {
 				userParts = append(userParts, msg)
@@ -474,14 +463,14 @@ func codexToolInput(name string, raw any) map[string]any {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
-	var decoded map[string]any
-	if json.Unmarshal([]byte(text), &decoded) == nil && decoded != nil {
-		return decoded
+	input := decodeToolInput(text)
+	if input == nil {
+		input = map[string]any{"raw": text}
 	}
-	if strings.EqualFold(strings.TrimSpace(name), "apply_patch") {
+	if raw, ok := input["raw"].(string); ok && raw == text && strings.EqualFold(strings.TrimSpace(name), "apply_patch") {
 		return map[string]any{"input": text}
 	}
-	return map[string]any{"raw": text}
+	return input
 }
 
 func codexStructuredItemInput(itemType string, item map[string]any) map[string]any {

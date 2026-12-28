@@ -141,37 +141,7 @@ func SaveDesktopInstance(path string, instance *DesktopInstance) error {
 		return err
 	}
 	encoded = append(encoded, '\n')
-	tmp, err := os.CreateTemp(dir, ".desktop-instance-*.json")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(name)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(encoded); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(name, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return writeAtomicFile(path, encoded)
 }
 
 // RemoveDesktopInstance removes the discovery record only when it still names

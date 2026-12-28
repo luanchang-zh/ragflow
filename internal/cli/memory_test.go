@@ -19,7 +19,6 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -115,7 +114,7 @@ func (te *agentTestEnv) hook(t *testing.T, host string, event map[string]any) st
 	env := te.env
 	env.Stdin = bytes.NewReader(raw)
 	var stdout, stderr bytes.Buffer
-	code := RunMemoryCLIWithEnv([]string{"memory", "hook", "--host", host, "--config", te.config}, &stdout, &stderr, env)
+	code := RunMemoryCLIWithEnv([]string{"capture-memory", host, "--config", te.config}, &stdout, &stderr, env)
 	if code != 0 {
 		t.Fatalf("hook exit=%d stderr=%s", code, stderr.String())
 	}
@@ -239,8 +238,8 @@ func TestMemoryHookCompleteTurnReminderRedactionAndSessionEnd(t *testing.T) {
 		if turn.Target.MemoryID != "mem-1" || turn.Target.InstanceID != "inst-local" || turn.Target.Identity != "user-1" {
 			t.Fatalf("turn target = %+v", turn.Target)
 		}
-		if turn.Source.Host != memorypkg.HostCodex || turn.Source.SessionID != "s-1" {
-			t.Fatalf("turn source = %+v", turn.Source)
+		if turn.Target.Host != memorypkg.HostCodex || turn.SessionID != "s-1" {
+			t.Fatalf("turn source = %+v", turn.Target)
 		}
 	}
 	t1 := findTurn(turns, "t1")
@@ -459,20 +458,13 @@ func TestMemoryHookWorkBuddyAndDSHOfflineAggregation(t *testing.T) {
 		"subagents": []map[string]any{{"agent_id": "sub-1", "agent_type": "subagent", "task": "investigate", "summary": "child result", "status": "completed"}},
 		"reason":    "completed",
 	})
-	// DSH raw envelope rejects injected user messages and hidden reasoning.
-	rawInjected, _ := json.Marshal(map[string]any{
-		"host": "dsh", "session_id": "dsh-inject",
-		"event": map[string]any{"type": "user/message", "seq": 1, "time": 1766550000000,
-			"data": map[string]any{"turn": 1, "source": map[string]any{"kind": "skill-catalog"}, "content": []any{map[string]any{"type": "text", "text": "injected"}}}},
+	// The standardized DSH Hook still checks whether a prompt is human.
+	te.hook(t, memorypkg.HostDSH, map[string]any{
+		"host": "dsh", "hook_event_name": "UserPromptSubmit", "session_id": "dsh-inject",
+		"turn_id": "1", "source": "skill-catalog", "prompt": "injected",
 	})
-	env := te.env
-	env.Stdin = bytes.NewReader(rawInjected)
-	var stdout, stderr bytes.Buffer
-	if code := RunMemoryCLIWithEnv([]string{"memory", "hook", "--host", "dsh", "--config", te.config}, &stdout, &stderr, env); code != 0 {
-		t.Fatalf("dsh injected hook code=%d", code)
-	}
 	if len(te.snapshots(t, memorypkg.HostDSH, "dsh-inject")) != 0 {
-		t.Fatal("injected DSH native prompt created a snapshot")
+		t.Fatal("injected DSH prompt created a snapshot")
 	}
 	// Subagent internal prompt does not create a human turn or reminder.
 	te.hook(t, memorypkg.HostDSH, map[string]any{
@@ -490,7 +482,7 @@ func TestMemoryHookWorkBuddyAndDSHOfflineAggregation(t *testing.T) {
 	}
 	var dsh *memorypkg.SpoolTurn
 	for i := range turns {
-		if turns[i].Source.SessionID == "dsh-1" {
+		if turns[i].SessionID == "dsh-1" {
 			dsh = &turns[i]
 		}
 	}
@@ -574,7 +566,7 @@ func TestMemoryHookCapacityProtectsExistingTurns(t *testing.T) {
 	}
 }
 
-func TestMemorySetupInstallsHooksPreservesLegacyStateAndDoesNotInstallScheduler(t *testing.T) {
+func TestMemoryInstallUninstallHooks(t *testing.T) {
 	for _, host := range []string{memorypkg.HostCodex, memorypkg.HostWorkBuddy} {
 		t.Run(host, func(t *testing.T) {
 			te := newAgentTestEnv(t)
@@ -588,16 +580,24 @@ func TestMemorySetupInstallsHooksPreservesLegacyStateAndDoesNotInstallScheduler(
 					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"id": "user-1", "email": "u@example.com"}})
 				case "/api/v1/memories/mem-1/config":
 					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"id": "mem-1", "name": "Memory", "operator_permission": 15}})
+				case "/api/v1/memories/mem-other/config":
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"id": "mem-other", "name": "Other", "operator_permission": 15}})
 				default:
-					w.WriteHeader(http.StatusNotFound)
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte(`{"code":403,"message":"permission denied"}`))
 				}
 			}))
 			defer server.Close()
 			env := te.env
+			env.Executable = func() (string, error) {
+				return filepath.Join(te.home, "bin dir", "ragflow-cli"), nil
+			}
 			env.LookupEnv = func(key string) (string, bool) {
 				switch key {
 				case "RAGFLOW_AGENT_MEMORY_STATE_DIR":
 					return te.stateDir, true
+				case "RAGFLOW_HOST":
+					return server.URL, true
 				case "RAGFLOW_API_KEY":
 					return "test-key", true
 				case "CODEX_HOME":
@@ -607,6 +607,13 @@ func TestMemorySetupInstallsHooksPreservesLegacyStateAndDoesNotInstallScheduler(
 				}
 				return "", false
 			}
+			configPath := filepath.Join(te.configDir, "config with space", "config.json")
+			cfg := memorypkg.DefaultFileConfig()
+			cfg.Identity = "user-1"
+			cfg.Hosts[host] = memorypkg.HostTarget{MemoryID: "mem-1", Mode: memorypkg.ModeReadCapture, UserID: "user-1", AgentID: host}
+			if err := memorypkg.SaveFileConfig(configPath, &cfg); err != nil {
+				t.Fatal(err)
+			}
 			hostConfig := filepath.Join(te.home, ".codex", "hooks.json")
 			if host == memorypkg.HostWorkBuddy {
 				hostConfig = filepath.Join(te.home, ".workbuddy", "settings.json")
@@ -614,370 +621,429 @@ func TestMemorySetupInstallsHooksPreservesLegacyStateAndDoesNotInstallScheduler(
 			if err := os.MkdirAll(filepath.Dir(hostConfig), 0o700); err != nil {
 				t.Fatal(err)
 			}
+			cliPath, err := env.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldManaged := quoteAgentShellArg(cliPath) + " memory hook --host " + host + " --config " + quoteAgentShellArg(configPath)
+			otherConfig := buildAgentHookCommand(cliPath, host, "other.json")
+			otherTool := buildAgentHookCommand("ragflow-cli-helper", host, configPath)
 			initial := map[string]any{
-				"theme": "dark",
-				"hooks": map[string]any{"Stop": []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": "echo unrelated"}}}}},
+				"theme": "dark", "thirdPartyID": int64(9007199254740993),
+				"hooks": map[string]any{"Stop": []any{
+					map[string]any{"hooks": []any{
+						map[string]any{"type": "command", "command": "echo unrelated"},
+						map[string]any{"type": "command", "command": oldManaged},
+						map[string]any{"type": "command", "command": otherConfig},
+						map[string]any{"type": "command", "command": otherTool},
+						map[string]any{"type": "command", "command": "ragflow-cli ls datasets"},
+					}},
+				}},
 			}
 			initialBytes, _ := json.MarshalIndent(initial, "", "  ")
 			if err := os.WriteFile(hostConfig, initialBytes, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			// Existing local queue and scheduler files must not be destroyed.
-			if err := os.MkdirAll(filepath.Join(te.stateDir, "batches"), 0o700); err != nil {
+			otherHostConfig := filepath.Join(te.home, "other-host.json")
+			otherInitial := []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"ragflow-cli capture-memory dsh"}]}]}}`)
+			if err := os.WriteFile(otherHostConfig, otherInitial, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			legacyState := filepath.Join(te.stateDir, "state.json")
-			legacyBatch := filepath.Join(te.stateDir, "batches", "old.json")
-			if err := os.WriteFile(legacyState, []byte(`{"version":1}`), 0o600); err != nil {
-				t.Fatal(err)
+
+			// Missing positional arguments must fail and must not inherit the old target.
+			for _, args := range [][]string{
+				{"install-hook"},
+				{"install-hook", host},
+				{"install-hook", host, "mem-1", "extra"},
+				{"install-hook", host, "mem-1", "--agent-host", host},
+				{"install-hook", host, "mem-1", "--mode", "disabled"},
+			} {
+				var stdout, stderr bytes.Buffer
+				if code := RunMemoryCLIWithEnv(args, &stdout, &stderr, env); code != 2 {
+					t.Fatalf("%v exit=%d stdout=%s stderr=%s", args, code, stdout.String(), stderr.String())
+				}
 			}
-			if err := os.WriteFile(legacyBatch, []byte(`{"batch_id":"old"}`), 0o600); err != nil {
-				t.Fatal(err)
+			unchanged, err := memorypkg.LoadFileConfig(configPath, false)
+			if err != nil || unchanged.Hosts[host].MemoryID != "mem-1" {
+				t.Fatalf("failed install changed binding: %+v err=%v", unchanged, err)
 			}
-			unitDir := filepath.Join(te.configDir, "systemd", "user")
-			if err := os.MkdirAll(unitDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			legacyTimer := filepath.Join(unitDir, "ragflow-memory-flush.timer")
-			if err := os.WriteFile(legacyTimer, []byte("legacy"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			args := []string{"memory", "setup", "--agent-host", host, "--memory-id", "mem-1", "--server", server.URL,
-				"--mode", "read_capture", "--no-scheduler", "--config", te.config, "--output", "json"}
+
+			// Failed target verification must not create or replace a binding.
+			freshConfig := filepath.Join(te.configDir, "fresh", "config.json")
 			var stdout, stderr bytes.Buffer
+			if code := RunMemoryCLIWithEnv([]string{"install-hook", host, "mem-forbidden", "--config", freshConfig}, &stdout, &stderr, env); code == 0 {
+				t.Fatalf("forbidden install succeeded: %s", stdout.String())
+			}
+			if _, err := os.Stat(freshConfig); !os.IsNotExist(err) {
+				t.Fatalf("failed install created config: %v", err)
+			}
+
+			args := []string{"install-hook", host, "mem-other", "--config", configPath, "--output", "json"}
+			stdout.Reset()
+			stderr.Reset()
 			if code := RunMemoryCLIWithEnv(args, &stdout, &stderr, env); code != 0 {
-				t.Fatalf("setup exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+				t.Fatalf("install-hook exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 			}
-			cfg, err := memorypkg.LoadFileConfig(te.config, false)
-			if err != nil {
-				t.Fatal(err)
+			var result memorySetupResult
+			if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &result); err != nil || result.Action != "installed" || result.MemoryID != "mem-other" || !result.HostConfigured {
+				t.Fatalf("install result = %q err=%v", stdout.String(), err)
 			}
-			if cfg.Hosts[host].MemoryID != "mem-1" || cfg.Hosts[host].Mode != memorypkg.ModeReadCapture || cfg.Identity != "user-1" {
-				t.Fatalf("config target = %+v identity=%q", cfg.Hosts[host], cfg.Identity)
+			loaded, err := memorypkg.LoadFileConfig(configPath, false)
+			if err != nil || loaded.Hosts[host].MemoryID != "mem-other" || loaded.ServerURL != server.URL || loaded.Identity != "user-1" {
+				t.Fatalf("config target = %+v err=%v", loaded, err)
 			}
 			data, _ := os.ReadFile(hostConfig)
-			if !strings.Contains(string(data), "memory hook --host "+host) || !strings.Contains(string(data), "echo unrelated") || !strings.Contains(string(data), `"theme": "dark"`) {
+			wantCommand := quoteAgentShellArg(cliPath) + " capture-memory " + host + " --config " + quoteAgentShellArg(configPath)
+			if !strings.Contains(string(data), wantCommand) || !strings.Contains(string(data), `"echo unrelated"`) ||
+				!strings.Contains(string(data), `"ragflow-cli ls datasets"`) || !strings.Contains(string(data), `"theme": "dark"`) {
 				t.Fatalf("hooks file = %s", data)
+			}
+			if strings.Contains(string(data), "memory hook") {
+				t.Fatalf("legacy managed hook was not replaced: %s", data)
 			}
 			for _, event := range []string{"PreToolUse", "PostToolUse", "SubagentStart", "SubagentStop"} {
 				if strings.Contains(string(data), event) {
-					t.Errorf("setup registered unused event %s", event)
+					t.Errorf("install registered unused event %s", event)
 				}
 			}
 			if strings.Contains(string(data), "test-key") {
 				t.Fatal("API key leaked into host hooks config")
 			}
-			if _, err := os.Stat(legacyState); err != nil {
-				t.Fatal("setup removed legacy queue state")
-			}
-			if _, err := os.Stat(legacyBatch); err != nil {
-				t.Fatal("setup removed legacy batch")
-			}
-			if raw, _ := os.ReadFile(legacyTimer); string(raw) != "legacy" {
-				t.Fatal("setup changed legacy scheduler file")
-			}
-			// Repeat setup is idempotent.
+
+			// Repeat install is idempotent.
 			stdout.Reset()
 			stderr.Reset()
 			if code := RunMemoryCLIWithEnv(args, &stdout, &stderr, env); code != 0 {
-				t.Fatalf("second setup exit=%d stderr=%s", code, stderr.String())
+				t.Fatalf("second install exit=%d stderr=%s", code, stderr.String())
 			}
 			data2, _ := os.ReadFile(hostConfig)
-			if strings.Count(string(data2), "memory hook --host "+host) != strings.Count(string(data), "memory hook --host "+host) {
-				t.Fatalf("repeat setup duplicated hooks:\n%s", data2)
+			if strings.Count(string(data2), wantCommand) != strings.Count(string(data), wantCommand) {
+				t.Fatalf("repeat install duplicated hooks:\n%s", data2)
 			}
-			// Disable and uninstall preserve legacy files/config.
+
+			// Uninstall removes only this tool's registration and leaves other hosts intact.
 			stdout.Reset()
 			stderr.Reset()
-			if code := RunMemoryCLIWithEnv([]string{"memory", "setup", "--agent-host", host, "--memory-id", "mem-1", "--mode", "disabled", "--no-scheduler", "--config", te.config, "--output", "json"}, &stdout, &stderr, env); code != 0 {
-				t.Fatalf("disable setup exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
-			}
-			disabledCfg, err := memorypkg.LoadFileConfig(te.config, false)
-			if err != nil || disabledCfg.Hosts[host].Mode != memorypkg.ModeDisabled {
-				t.Fatalf("disabled config = %+v err=%v", disabledCfg, err)
-			}
-			stdout.Reset()
-			stderr.Reset()
-			if code := RunMemoryCLIWithEnv([]string{"memory", "setup", "--agent-host", host, "--uninstall", "--config", te.config}, &stdout, &stderr, env); code != 0 {
-				t.Fatalf("uninstall exit=%d stderr=%s", code, stderr.String())
+			if code := RunMemoryCLIWithEnv([]string{"uninstall-hook", host, "--config", configPath, "--output", "json"}, &stdout, &stderr, env); code != 0 {
+				t.Fatalf("uninstall exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 			}
 			data3, _ := os.ReadFile(hostConfig)
-			if strings.Contains(string(data3), "memory hook --host "+host) || !strings.Contains(string(data3), "echo unrelated") {
+			if !bytes.Contains(data3, []byte("9007199254740993")) || !strings.Contains(string(data3), otherConfig) || !strings.Contains(string(data3), otherTool) || strings.Contains(string(data3), wantCommand) || strings.Contains(string(data3), "memory hook") ||
+				!strings.Contains(string(data3), `"echo unrelated"`) || !strings.Contains(string(data3), `"ragflow-cli ls datasets"`) {
 				t.Fatalf("uninstall hooks file = %s", data3)
 			}
-			if _, err := os.Stat(legacyState); err != nil {
-				t.Fatal("uninstall removed legacy queue state")
+			if otherAfter, _ := os.ReadFile(otherHostConfig); !bytes.Equal(otherAfter, otherInitial) {
+				t.Fatalf("uninstall touched another host config: %s", otherAfter)
 			}
-			if raw, _ := os.ReadFile(legacyTimer); string(raw) != "legacy" {
-				t.Fatal("uninstall changed legacy scheduler files")
+			for _, args := range [][]string{{"uninstall-hook"}, {"uninstall-hook", host, "extra"}, {"uninstall-hook", host, "--uninstall"}} {
+				stdout.Reset()
+				stderr.Reset()
+				if code := RunMemoryCLIWithEnv(args, &stdout, &stderr, env); code != 2 {
+					t.Fatalf("%v exit=%d stdout=%s stderr=%s", args, code, stdout.String(), stderr.String())
+				}
 			}
 		})
 	}
 }
 
-func TestMemorySetupDSHPluginStagingWithoutScheduler(t *testing.T) {
+func TestMemoryInstallDSHPluginAndLegacyCommands(t *testing.T) {
 	te := newAgentTestEnv(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/users/me" {
+		switch r.URL.Path {
+		case "/api/v1/users/me":
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"id": "user-1"}})
-			return
+		case "/api/v1/memories/mem-dsh/config":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"id": "mem-dsh", "name": "DSH Memory", "operator_permission": 15}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"id": "mem-dsh", "name": "DSH Memory", "operator_permission": 15}})
 	}))
 	defer server.Close()
 	pluginSource, err := filepath.Abs(filepath.Join("..", "..", "plugins", "dsh-ragflow-memory"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	pluginDir := filepath.Join(te.configDir, "staged-dsh")
+	pluginDir := filepath.Join(te.configDir, "staged with space")
 	env := te.env
 	env.LookupEnv = func(key string) (string, bool) {
 		switch key {
 		case "RAGFLOW_AGENT_MEMORY_STATE_DIR":
 			return te.stateDir, true
+		case "RAGFLOW_HOST":
+			return server.URL, true
 		case "RAGFLOW_API_KEY":
 			return "test-key", true
+		case "RAGFLOW_DSH_PLUGIN_SOURCE":
+			return pluginSource, true
+		case "RAGFLOW_DSH_PLUGIN_DIR":
+			return pluginDir, true
 		}
 		return "", false
 	}
 	var stdout, stderr bytes.Buffer
-	code := RunMemoryCLIWithEnv([]string{"memory", "setup", "--agent-host", "dsh", "--memory-id", "mem-dsh", "--server", server.URL,
-		"--mode", "read_capture", "--dsh-plugin-source", pluginSource, "--dsh-plugin-dir", pluginDir,
-		"--config", te.config, "--output", "json"}, &stdout, &stderr, env)
+	code := RunMemoryCLIWithEnv([]string{"install-hook", "dsh", "mem-dsh", "--config", te.config, "--output", "json"}, &stdout, &stderr, env)
 	if code != 0 {
-		t.Fatalf("dsh setup exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+		t.Fatalf("dsh install exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
-	var setupResult memorySetupResult
-	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &setupResult); err != nil {
-		t.Fatalf("decode dsh setup result %q: %v", stdout.String(), err)
+	var result memorySetupResult
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &result); err != nil {
+		t.Fatalf("decode dsh result %q: %v", stdout.String(), err)
 	}
-	if setupResult.HostConfigured || setupResult.HostConfigPath != "" || setupResult.DSHPatchFile == "" || setupResult.DSHPluginDir == "" {
-		t.Fatalf("dsh setup over-reported host configuration: %+v", setupResult)
+	if result.HostConfigured || result.HostConfigPath != "" || result.DSHPatchFile == "" || result.DSHPluginDir == "" {
+		t.Fatalf("dsh install over-reported host configuration: %+v", result)
 	}
-	if _, err := os.Stat(filepath.Join(pluginDir, "ragflow-memory", "index.js")); err != nil {
-		t.Fatal(err)
+	adapter, err := os.ReadFile(filepath.Join(pluginDir, "ragflow-memory", "adapter.js"))
+	if err != nil || !strings.Contains(string(adapter), "capture-memory") || strings.Contains(string(adapter), "'memory', 'hook'") {
+		t.Fatalf("staged adapter = %s err=%v", adapter, err)
 	}
 	patch, err := os.ReadFile(filepath.Join(pluginDir, "ragflow-memory.patch.yml"))
-	if err != nil || !strings.Contains(string(patch), "- insert:") || !strings.Contains(string(patch), "id: ragflow-memory") {
+	if err != nil || !strings.Contains(string(patch), "- insert:") || !strings.Contains(string(patch), "id: ragflow-memory") || !strings.Contains(string(patch), te.config) {
 		t.Fatalf("dsh patch = %s err=%v", patch, err)
 	}
-	if _, err := os.Stat(filepath.Join(te.configDir, "systemd", "user", "ragflow-memory-flush.timer")); !os.IsNotExist(err) {
-		t.Fatal("setup installed legacy scheduler timer")
+	if err := os.WriteFile(filepath.Join(pluginDir, "ragflow-memory", "keep.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := RunMemoryCLIWithEnv([]string{"memory", "setup", "--agent-host", "dsh", "--uninstall", "--dsh-plugin-dir", pluginDir, "--config", te.config}, &stdout, &stderr, env); code != 0 {
-		t.Fatalf("dsh uninstall exit=%d stderr=%s", code, stderr.String())
+	if code := RunMemoryCLIWithEnv([]string{"uninstall-hook", "dsh", "--config", te.config}, &stdout, &stderr, env); code != 0 {
+		t.Fatalf("dsh uninstall exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
 	if _, err := os.Stat(filepath.Join(pluginDir, "ragflow-memory", "index.js")); !os.IsNotExist(err) {
 		t.Fatalf("staged plugin remained after uninstall: %v", err)
 	}
-}
+	if _, err := os.Stat(filepath.Join(pluginDir, "ragflow-memory.patch.yml")); !os.IsNotExist(err) {
+		t.Fatalf("staged patch remained after uninstall: %v", err)
+	}
+	if keep, err := os.ReadFile(filepath.Join(pluginDir, "ragflow-memory", "keep.txt")); err != nil || string(keep) != "keep" {
+		t.Fatalf("uninstall removed unrelated file: %q %v", keep, err)
+	}
 
-func TestMemoryCLISearchReadAndLocalDiscoveryPreserved(t *testing.T) {
-	te := newAgentTestEnv(t)
-	var mu sync.Mutex
-	var seen []string
-	var calls int
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		seen = append(seen, r.Method+" "+r.URL.Path)
-		calls++
-		mu.Unlock()
-		if r.Header.Get("Authorization") != "" || r.Header.Get(memorypkg.DesktopControlHeader) != "local-control-inst-1" {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/retrieve"):
-			raw, _ := io.ReadAll(r.Body)
-			var body map[string]any
-			_ = json.Unmarshal(raw, &body)
-			kind := "facts"
-			if types, ok := body["types"].([]any); ok && len(types) == 1 && types[0] == "raw" {
-				kind = "raw"
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "message": "success", "data": []map[string]any{{
-				"message_id": 7, "message_type": "raw", "content": "local " + kind, "valid_at": "2026-12-25 09:00:00", "status": true,
-			}}})
-		case strings.Contains(r.URL.Path, "/content"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "message": "success", "data": map[string]any{
-				"message_id": 7, "message_type": "raw", "content": "local record", "valid_at": "2026-12-25 09:00:00", "status": true,
-			}})
-		case r.URL.Path == "/api/v1/users/me":
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "message": "success", "data": map[string]any{"id": "local-owner"}})
-		case strings.HasSuffix(r.URL.Path, "/config"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "message": "success", "data": map[string]any{"id": "mem-1", "name": "Local Memory", "operator_permission": 15}})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer server.Close()
-	instancePath := memorypkg.InstancePathInDir(te.configDir)
-	if err := memorypkg.SaveDesktopInstance(instancePath, &memorypkg.DesktopInstance{
-		Version: memorypkg.DesktopInstanceVersion, InstanceID: "inst-1", PID: os.Getpid(),
-		Endpoint: server.URL, ControlToken: "local-control-inst-1", StartedAt: "2026-12-25T09:00:00Z",
-	}); err != nil {
-		t.Fatal(err)
+	// Public help lists only install-hook/uninstall-hook; capture-memory stays hidden.
+	stdout.Reset()
+	stderr.Reset()
+	if code := RunMemoryCLIWithEnv([]string{"install-hook", "--help"}, &stdout, &stderr, env); code != 0 {
+		t.Fatalf("help exit=%d stderr=%s", code, stderr.String())
 	}
-	cfgValue := memorypkg.DefaultFileConfig()
-	cfg := &cfgValue
-	cfg.Hosts[memorypkg.HostCodex] = memorypkg.HostTarget{MemoryID: "mem-1", Mode: memorypkg.ModeReadCapture, AgentID: "codex", UserID: "local-owner"}
-	te.writeConfig(t, cfg)
-	var stdout, stderr bytes.Buffer
-	if code := RunMemoryCLIWithEnv([]string{"memory", "setup", "--agent-host", "codex", "--memory-id", "mem-1", "--mode", "read_capture", "--no-hooks", "--no-scheduler", "--config", te.config, "--output", "json"}, &stdout, &stderr, te.env); code != 0 {
-		t.Fatalf("local setup exit=%d out=%s err=%s", code, stdout.String(), stderr.String())
-	}
-	loaded, err := memorypkg.LoadFileConfig(te.config, false)
-	if err != nil || loaded.LocalInstanceID != "inst-1" || loaded.Identity != "local-owner" || loaded.Hosts["codex"].MemoryID != "mem-1" {
-		t.Fatalf("local setup config = %+v err=%v", loaded, err)
-	}
-	for _, tc := range []struct {
-		args []string
-		want string
-	}{
-		{[]string{"memory", "search-facts", "hello", "--output", "json"}, "local facts"},
-		{[]string{"memory", "search-messages", "--output", "json"}, "local raw"},
-		{[]string{"memory", "read-record", "7", "--output", "json"}, "local record"},
-	} {
-		stdout.Reset()
-		stderr.Reset()
-		if code := RunMemoryCLIWithEnv(tc.args, &stdout, &stderr, te.env); code != 0 || !strings.Contains(stdout.String(), tc.want) {
-			t.Fatalf("%v exit=%d out=%s err=%s", tc.args, code, stdout.String(), stderr.String())
+	for _, want := range []string{"install-hook <host> <memory_id>", "uninstall-hook <host>"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("help missing %q: %s", want, stdout.String())
 		}
+	}
+	for _, unwanted := range []string{"capture-memory", "memory setup", "memory hook", "memory status", "memory queue", "search-facts", "search-messages", "read-record"} {
+		if strings.Contains(stdout.String(), unwanted) {
+			t.Fatalf("help disclosed %q: %s", unwanted, stdout.String())
+		}
+	}
+	if !IsMemoryHookCommand([]string{"capture-memory", "dsh"}) || !IsMemoryHookCommand([]string{"--config", "x", "install-hook", "codex", "m"}) {
+		t.Fatal("new hook commands not detected")
+	}
+	if IsMemoryHookCommand([]string{"memory", "status"}) || IsMemoryHookCommand([]string{"check-hook"}) {
+		t.Fatal("legacy command detected as hook command")
 	}
 	for _, args := range [][]string{
-		{"memory", "search", "x", "--config", te.config},
-		{"memory", "search-facts", "--memory-id", "other", "x"},
-		{"memory", "read-record", "7", "--host", "dsh"},
-		{"memory", "add", "--content", "x"},
+		{"memory", "setup"},
+		{"memory", "hook", "--host", "codex"},
+		{"memory", "status"},
+		{"memory", "queue", "list"},
+		{"memory", "search-facts", "q"},
+		{"memory", "read-record", "1"},
+		{"check-hook", "codex"},
 	} {
 		stdout.Reset()
 		stderr.Reset()
-		if code := RunMemoryCLIWithEnv(args, &stdout, &stderr, te.env); code != 2 {
-			t.Fatalf("%v accepted: %d", args, code)
+		if code := RunMemoryCLIWithEnv(args, &stdout, &stderr, env); code != 2 {
+			t.Fatalf("legacy %v exit=%d stdout=%s stderr=%s", args, code, stdout.String(), stderr.String())
 		}
-	}
-	// Hook remains local-only; flush performs no network I/O and does not create
-	// or touch old queue files.
-	te.hook(t, memorypkg.HostCodex, promptEvent(memorypkg.HostCodex, "s-local", "t1", "offline hook turn"))
-	te.hook(t, memorypkg.HostCodex, stopEvent(memorypkg.HostCodex, "s-local", "t1", "local answer"))
-	te.hook(t, memorypkg.HostCodex, map[string]any{"hook_event_name": "SessionEnd", "session_id": "s-local"})
-	if len(te.turns(t)) != 1 {
-		t.Fatal("local hook did not publish spool turn")
-	}
-	mu.Lock()
-	beforeFlush := calls
-	mu.Unlock()
-	stdout.Reset()
-	stderr.Reset()
-	if code := RunMemoryCLIWithEnv([]string{"memory", "flush", "--config", te.config, "--output", "json"}, &stdout, &stderr, te.env); code != 0 {
-		t.Fatalf("flush exit=%d out=%s err=%s", code, stdout.String(), stderr.String())
-	}
-	if !strings.Contains(stdout.String(), `"managed_by":"desktop-spool"`) {
-		t.Fatalf("flush output = %s", stdout.String())
-	}
-	mu.Lock()
-	if calls != beforeFlush {
-		t.Fatalf("CLI flush performed network I/O: %v", seen)
-	}
-	mu.Unlock()
-	// Queue list exposes the new spool manifest state surface (empty until the
-	// Desktop consumer runs); queue commands remain parseable.
-	stdout.Reset()
-	stderr.Reset()
-	if code := RunMemoryCLIWithEnv([]string{"memory", "queue", "list", "--config", te.config, "--output", "json"}, &stdout, &stderr, te.env); code != 0 || !strings.Contains(stdout.String(), `"batches":[]`) {
-		t.Fatalf("queue list exit=%d out=%s err=%s", code, stdout.String(), stderr.String())
-	}
-	// Recall remains available after spool turns were published.
-	stdout.Reset()
-	stderr.Reset()
-	if code := RunMemoryCLIWithEnv([]string{"memory", "search-messages", "q", "--output", "json"}, &stdout, &stderr, te.env); code != 0 {
-		t.Fatalf("recall after spool turn exit=%d err=%s", code, stderr.String())
-	}
-	// Disabled target blocks recall locally.
-	cfg.Hosts[memorypkg.HostCodex] = memorypkg.HostTarget{MemoryID: "mem-1", Mode: memorypkg.ModeDisabled}
-	te.writeConfig(t, cfg)
-	stdout.Reset()
-	stderr.Reset()
-	if code := RunMemoryCLIWithEnv([]string{"memory", "search-messages", "q"}, &stdout, &stderr, te.env); code != 2 || !strings.Contains(stderr.String(), "readable memory target") {
-		t.Fatalf("disabled recall exit=%d err=%s", code, stderr.String())
 	}
 }
 
-func TestMemoryCLISearchPreviewSourcesAndReadOnlySelection(t *testing.T) {
+func TestMemoryCaptureLocalNoNetwork(t *testing.T) {
+	for _, host := range []string{memorypkg.HostCodex, memorypkg.HostDSH, memorypkg.HostWorkBuddy} {
+		t.Run(host, func(t *testing.T) {
+			te := newAgentTestEnv(t)
+			cfg := te.baseConfig("http://127.0.0.1:1")
+			te.writeConfig(t, cfg)
+			te.hook(t, host, promptEvent(host, "s-local", "t1", "offline hook turn"))
+			te.hook(t, host, stopEvent(host, "s-local", "t1", "local answer"))
+			te.hook(t, host, map[string]any{"hook_event_name": "SessionEnd", "session_id": "s-local"})
+			if atomic.LoadInt32(&te.calls) != 0 {
+				t.Fatalf("capture performed network I/O: %d", te.calls)
+			}
+			if turns := te.turns(t); len(turns) != 1 {
+				t.Fatalf("published turns = %d", len(turns))
+			}
+		})
+	}
+}
+
+func TestMemoryInstallHookUsesLocalDesktopDiscovery(t *testing.T) {
 	te := newAgentTestEnv(t)
-	var retrieveBody map[string]any
-	var contentPath string
+	var (
+		mu          sync.Mutex
+		authHeaders []string
+		controlHits int
+	)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer test-key" {
+		if r.Header.Get(memorypkg.DesktopControlHeader) != "desktop-control-test" {
 			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"code":401,"message":"desktop control credential required"}`))
 			return
 		}
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/retrieve"):
-			raw, _ := io.ReadAll(r.Body)
-			_ = json.Unmarshal(raw, &retrieveBody)
-			if retrieveBody["query"] == "disabled" {
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": 409, "message": "Facts pipeline is disabled; query raw records explicitly."})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "message": "success", "data": []map[string]any{
-				{"message_id": 1, "message_type": "memory_facts", "content": strings.Repeat("fact ", 8), "valid_at": "2026-12-24 10:00:00", "status": true, "sources": []map[string]any{{"raw_message_id": "9"}}},
-				{"message_id": 2, "message_type": "observation", "content": "obs body", "valid_at": "2026-12-24 10:01:00", "status": true, "sources": []map[string]any{{"fact_id": "1", "raw_id": "9"}}},
-			}})
-		case strings.HasSuffix(r.URL.Path, "/content"):
-			contentPath = r.URL.String()
-			if strings.Contains(r.URL.Path, ":99/") {
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "message": "success", "data": map[string]any{"message_id": 99, "message_type": "raw", "content": "hidden", "status": false}})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "message": "success", "data": map[string]any{
-				"message_id": 7, "message_type": "raw", "origin": "hook", "content": "complete raw body", "valid_at": "2026-12-24 10:00:00", "status": true,
-			}})
+		mu.Lock()
+		controlHits++
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/api/v1/users/me":
+			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"id":"local-user"}}`))
+		case "/api/v1/memories/mem-local/config":
+			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"id":"mem-local","name":"Local memory","operator_permission":15}}`))
+		case "/api/v1/memories/mem-read-only/config":
+			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"id":"mem-read-only","name":"Read only","operator_permission":1}}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":404,"message":"not found"}`))
 		}
 	}))
 	defer server.Close()
-	cfg := te.baseConfig(server.URL)
-	cfg.APIKey = "test-key"
-	cfg.DefaultHost = memorypkg.HostCodex
-	cfg.Hosts[memorypkg.HostDSH] = memorypkg.HostTarget{MemoryID: "mem-1", Mode: memorypkg.ModeReadOnly, UserID: "user-1"}
-	te.writeConfig(t, cfg)
+	instance := &memorypkg.DesktopInstance{
+		Version:      memorypkg.DesktopInstanceVersion,
+		InstanceID:   "instance-local",
+		PID:          os.Getpid(),
+		Endpoint:     server.URL,
+		MCPEndpoint:  server.URL + "/api/v1/mcp/memory",
+		ControlToken: "desktop-control-test",
+		StartedAt:    time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := memorypkg.SaveDesktopInstance(memorypkg.InstancePathInDir(te.configDir), instance); err != nil {
+		t.Fatal(err)
+	}
+
+	remind := false
+	cfg := memorypkg.DefaultFileConfig()
+	cfg.Hosts[memorypkg.HostCodex] = memorypkg.HostTarget{
+		MemoryID: "mem-old", Mode: memorypkg.ModeReadCapture, AgentID: "custom-agent", RemindEnabled: &remind, UserID: "old-user",
+	}
+	cfg.Hosts[memorypkg.HostWorkBuddy] = memorypkg.HostTarget{MemoryID: "mem-workbuddy", Mode: memorypkg.ModeReadOnly}
+	te.writeConfig(t, &cfg)
+
+	cliPath := filepath.Join(te.home, "bin dir", "ragflow-cli")
+	env := te.env
+	env.Executable = func() (string, error) { return cliPath, nil }
 	var stdout, stderr bytes.Buffer
-	if code := RunMemoryCLIWithEnv([]string{"memory", "search-facts", "fact", "--preview-chars", "12", "--output", "json"}, &stdout, &stderr, te.env); code != 0 {
-		t.Fatalf("search-facts exit=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	if code := RunMemoryCLIWithEnv([]string{"install-hook", "codex", "mem-local", "--config", te.config, "--output", "json"}, &stdout, &stderr, env); code != 0 {
+		t.Fatalf("local install exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
-	var searchResp memorypkg.SearchResponse
-	if err := json.Unmarshal(stdout.Bytes(), &searchResp); err != nil || len(searchResp.Results) != 2 {
-		t.Fatalf("search response %q err=%v", stdout.String(), err)
+	var result memorySetupResult
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &result); err != nil || result.Action != "installed" || result.MemoryID != "mem-local" || result.ServerURL != server.URL || !result.HostConfigured {
+		t.Fatalf("local install result = %q err=%v", stdout.String(), err)
 	}
-	if !searchResp.Results[0].Truncated || len(searchResp.Results[0].SourceIDs) != 1 || searchResp.Results[0].SourceIDs[0] != "9" {
-		t.Fatalf("fact preview/source = %+v", searchResp.Results[0])
+	loaded, err := memorypkg.LoadFileConfig(te.config, false)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(searchResp.Results[1].Sources) != 1 || searchResp.Results[1].Sources[0].FactID != "1" || searchResp.Results[1].Sources[0].RawID != "9" {
-		t.Fatalf("observation sources = %+v", searchResp.Results[1])
+	target := loaded.Hosts[memorypkg.HostCodex]
+	if target.MemoryID != "mem-local" || target.AgentID != "custom-agent" || target.UserID != "local-user" ||
+		target.RemindEnabled == nil || *target.RemindEnabled || loaded.Hosts[memorypkg.HostWorkBuddy].MemoryID != "mem-workbuddy" {
+		t.Fatalf("local binding = %+v hosts=%+v", target, loaded.Hosts)
 	}
+	if loaded.LocalInstanceID != "instance-local" || loaded.MCPEndpoint != instance.MCPEndpoint || loaded.ServerURL != "" || loaded.APIKey != "" {
+		t.Fatalf("local config fields = %+v", loaded)
+	}
+	rawConfig, err := os.ReadFile(te.config)
+	if err != nil || strings.Contains(string(rawConfig), "desktop-control-test") {
+		t.Fatalf("local config leaked control credential: %s err=%v", rawConfig, err)
+	}
+	hookPath := filepath.Join(te.home, ".codex", "hooks.json")
+	hooks, err := os.ReadFile(hookPath)
+	wantCommand := quoteAgentShellArg(cliPath) + " capture-memory codex --config " + quoteAgentShellArg(te.config)
+	if err != nil || !strings.Contains(string(hooks), wantCommand) || strings.Contains(string(hooks), "desktop-control-test") {
+		t.Fatalf("local hooks = %s err=%v", hooks, err)
+	}
+	mu.Lock()
+	if controlHits == 0 || len(authHeaders) != controlHits {
+		t.Fatalf("local discovery requests = %d auth=%v", controlHits, authHeaders)
+	}
+	for _, auth := range authHeaders {
+		if auth != "" {
+			t.Fatalf("local discovery used bearer auth %q", auth)
+		}
+	}
+	mu.Unlock()
+
+	// A read-only target fails before writing the target or any host hook.
+	freshConfig := filepath.Join(te.configDir, "fresh-local", "config.json")
+	env.Executable = func() (string, error) { return filepath.Join(te.home, "other bin", "ragflow-cli"), nil }
 	stdout.Reset()
 	stderr.Reset()
-	if code := RunMemoryCLIWithEnv([]string{"memory", "search-facts", "disabled", "--output", "json"}, &stdout, &stderr, te.env); code != 1 || !strings.Contains(stdout.String(), `"code":"PIPELINE_DISABLED"`) {
-		t.Fatalf("disabled search exit=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	if code := RunMemoryCLIWithEnv([]string{"install-hook", "workbuddy", "mem-read-only", "--config", freshConfig}, &stdout, &stderr, env); code != 1 {
+		t.Fatalf("read-only local install exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
-	stdout.Reset()
-	stderr.Reset()
-	if code := RunMemoryCLIWithEnv([]string{"memory", "read-record", "7", "--output", "json"}, &stdout, &stderr, te.env); code != 0 || !strings.Contains(stdout.String(), "complete raw body") {
-		t.Fatalf("read-record exit=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	if _, err := os.Stat(freshConfig); !os.IsNotExist(err) {
+		t.Fatalf("read-only install wrote config: %v", err)
 	}
-	if !strings.HasSuffix(contentPath, "/content") || strings.Contains(contentPath, "view=") {
-		t.Fatalf("content path = %q", contentPath)
+	if _, err := os.Stat(filepath.Join(te.home, ".workbuddy", "settings.json")); !os.IsNotExist(err) {
+		t.Fatalf("read-only install wrote hooks: %v", err)
 	}
-	stdout.Reset()
-	stderr.Reset()
-	if code := RunMemoryCLIWithEnv([]string{"memory", "search-messages", "q", "--filter-host", "dsh", "--output", "json"}, &stdout, &stderr, te.env); code != 0 {
-		t.Fatalf("filter-host exit=%d err=%s", code, stderr.String())
-	}
-	if retrieveBody["host"] != "dsh" {
-		t.Fatalf("filter-host body = %+v", retrieveBody)
+}
+
+func TestHookInstallRestoresFilesOnBindingFailure(t *testing.T) {
+	for _, host := range []string{"codex", "workbuddy", "dsh"} {
+		t.Run(host, func(t *testing.T) {
+			te := newAgentTestEnv(t)
+			source, err := filepath.Abs("../../plugins/dsh-ragflow-memory")
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/users/me" {
+					w.Write([]byte(`{"code":0,"data":{"id":"u"}}`))
+					return
+				}
+				// Make the final rename fail after the existing binding has been read.
+				if err := os.MkdirAll(te.config, 0700); err != nil {
+					t.Error(err)
+				}
+				w.Write([]byte(`{"code":0,"data":{"id":"m","operator_permission":15}}`))
+			}))
+			defer server.Close()
+			vars := map[string]string{"RAGFLOW_DSH_PLUGIN_SOURCE": source, "RAGFLOW_HOST": server.URL, "RAGFLOW_API_KEY": "test"}
+			te.env.LookupEnv = func(key string) (string, bool) { v, ok := vars[key]; return v, ok }
+			path, err := hookConfigPath(te.env, host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pluginDir := resolveDSHPluginTargetDir(te.config, te.env)
+			if host == "dsh" {
+				path = filepath.Join(pluginDir, "ragflow-memory", "index.js")
+			}
+			before := []byte(`{"keep":true}`)
+			if host != "workbuddy" {
+				if err := memorypkg.WritePrivateFile(path, before); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out, diag bytes.Buffer
+			code := RunMemoryCLIWithEnv([]string{"install-hook", host, "m"}, &out, &diag, te.env)
+			if info, err := os.Stat(te.config); code != 1 || err != nil || !info.IsDir() || !strings.Contains(diag.String(), "config.json") {
+				t.Fatalf("expected binding write failure: %d %s", code, diag.String())
+			}
+			if host == "workbuddy" {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("new hook left behind: %v", err)
+				}
+				return
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, before) {
+				t.Fatalf("original file not restored: %s %v", got, err)
+			}
+			if host == "dsh" {
+				for _, file := range []string{"ragflow-memory.patch.yml", "ragflow-memory/package.json", "ragflow-memory/adapter.js"} {
+					if _, err := os.Stat(filepath.Join(pluginDir, file)); !os.IsNotExist(err) {
+						t.Errorf("partial install: %s", file)
+					}
+				}
+			}
+		})
 	}
 }

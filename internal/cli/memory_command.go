@@ -17,7 +17,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -25,166 +24,73 @@ import (
 	memorypkg "ragflow/internal/memory"
 )
 
-// IsMemoryCommand reports whether args invoke the `memory` subcommand.
-func IsMemoryCommand(args []string) bool {
+// IsMemoryHookCommand reports whether args invoke one of the top-level Hook
+// management commands. The capture entry is intentionally hidden from help but
+// still dispatched before the generic CLI initializes a server connection.
+func IsMemoryHookCommand(args []string) bool {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
 			return false
 		}
-		if arg == "--config" {
+		if arg == "--config" || arg == "-o" || arg == "--output" {
 			i++
 			continue
 		}
-		if strings.HasPrefix(arg, "--config=") {
+		if strings.HasPrefix(arg, "--config=") || strings.HasPrefix(arg, "--output=") {
 			continue
 		}
 		if strings.HasPrefix(arg, "-") {
 			return false
 		}
-		return arg == "memory"
+		return arg == "install-hook" || arg == "uninstall-hook" || arg == "capture-memory"
 	}
 	return false
 }
 
-// RunMemoryCLI executes `ragflow-cli memory ...` and returns the process exit
-// code: 0 success, 1 server/network error, 2 argument or local config error.
+// RunMemoryCLI executes one of the top-level Agent Memory Hook commands and
+// returns the process exit code: 0 success, 1 server/network error,
+// 2 argument or local config error.
 func RunMemoryCLI(args []string, stdout, stderr io.Writer) int {
 	return RunMemoryCLIWithEnv(args, stdout, stderr, defaultMemoryCLIEnv())
 }
 
 // RunMemoryCLIWithEnv executes with injectable environment hooks for tests.
 func RunMemoryCLIWithEnv(args []string, stdout, stderr io.Writer, env MemoryCLIEnv) int {
+	defaults := defaultMemoryCLIEnv()
 	if env.LookupEnv == nil {
-		env.LookupEnv = defaultMemoryCLIEnv().LookupEnv
+		env.LookupEnv = defaults.LookupEnv
 	}
 	if env.UserConfigDir == nil {
-		env.UserConfigDir = defaultMemoryCLIEnv().UserConfigDir
+		env.UserConfigDir = defaults.UserConfigDir
 	}
 	if env.HomeDir == nil {
-		env.HomeDir = defaultMemoryCLIEnv().HomeDir
+		env.HomeDir = defaults.HomeDir
 	}
 	if env.Getwd == nil {
-		env.Getwd = defaultMemoryCLIEnv().Getwd
+		env.Getwd = defaults.Getwd
 	}
 	if env.HTTPClient == nil {
-		env.HTTPClient = defaultMemoryCLIEnv().HTTPClient
+		env.HTTPClient = defaults.HTTPClient
 	}
 	if env.Now == nil {
-		env.Now = defaultMemoryCLIEnv().Now
+		env.Now = defaults.Now
 	}
 	if env.Stdin == nil {
-		env.Stdin = defaultMemoryCLIEnv().Stdin
+		env.Stdin = defaults.Stdin
 	}
 	if env.Executable == nil {
-		env.Executable = defaultMemoryCLIEnv().Executable
+		env.Executable = defaults.Executable
 	}
 
-	var explicitConfigPath string
-	hasExplicitConfig := false
-	subArgs := make([]string, 0, len(args))
-	foundMemory := false
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if !foundMemory {
-			if arg == "--config" {
-				if i+1 >= len(args) {
-					fmt.Fprintln(stderr, "Error: --config requires a file path.")
-					return 2
-				}
-				explicitConfigPath = args[i+1]
-				hasExplicitConfig = true
-				i++
-				continue
-			}
-			if strings.HasPrefix(arg, "--config=") {
-				explicitConfigPath = strings.TrimPrefix(arg, "--config=")
-				hasExplicitConfig = true
-				continue
-			}
-			if arg == "memory" {
-				foundMemory = true
-				continue
-			}
-			fmt.Fprintf(stderr, "Error: unexpected argument before memory command: %s\n", arg)
-			return 2
-		}
-		subArgs = append(subArgs, arg)
-	}
-	if !foundMemory || len(subArgs) == 0 {
-		fmt.Fprintln(stderr, "Error: missing memory subcommand (expected: setup, hook, flush, status, queue, search-facts, search-messages, read-record).")
-		return 2
-	}
-	switch subArgs[0] {
-	case "--help", "-h":
-		printMemoryAgentCLIUsage(stdout)
-		return 0
-	case "setup":
-		return runMemorySetupCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
-	case "hook":
-		return runMemoryHookCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
-	case "flush":
-		return runMemoryFlushCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
-	case "status":
-		return runMemoryStatusCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
-	case "queue":
-		return runMemoryQueueCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
-	case "search-facts":
-		return runMemorySearchCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env, []string{memorypkg.MessageTypeFacts, memorypkg.MessageTypeObservation})
-	case "search-messages":
-		return runMemorySearchCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env, []string{memorypkg.MessageTypeRaw})
-	case "read-record":
-		return runMemoryReadRecordCLI(subArgs[1:], explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
-	default:
-		fmt.Fprintf(stderr, "Error: unknown memory subcommand %q (expected: setup, hook, flush, status, queue, search-facts, search-messages, read-record).\n", subArgs[0])
-		return 2
-	}
-}
-
-func printMemoryAgentCLIUsage(w io.Writer) {
-	fmt.Fprintln(w, `Usage:
-  ragflow-cli memory setup --agent-host codex|dsh|workbuddy --memory-id ID [--mode read_capture|read_only|disabled]
-        [--server URL] [--enable-remind|--no-remind] [--no-hooks] [--no-scheduler]
-        [--host-config PATH] [--dsh-plugin-source PATH] [--dsh-plugin-dir PATH]
-        [--disable|--uninstall] [--output text|json] [--config PATH]
-  ragflow-cli memory hook --host codex|dsh|workbuddy [--config PATH] < event.json
-  ragflow-cli memory flush [--batch BATCH_ID] [--output json|text] [--config PATH]
-  ragflow-cli memory status [--host HOST] [--output text|json] [--config PATH]
-  ragflow-cli memory queue list [--state STATE] [--output json|plain] [--config PATH]
-  ragflow-cli memory queue retry <batch_id> [--output json|plain] [--config PATH]
-  ragflow-cli memory queue discard <batch_id> --yes [--output json|plain] [--config PATH]
-  ragflow-cli memory search-facts [query]
-        [--limit N] [--preview-chars N] [--filter-host HOST] [--agent-id ID]
-        [--session-id ID] [--user-id ID] [--output json|plain]
-  ragflow-cli memory search-messages [query]
-        [--limit N] [--preview-chars N] [--filter-host HOST] [--agent-id ID]
-        [--session-id ID] [--user-id ID] [--output json|plain]
-  ragflow-cli memory read-record <id> [--output json|plain]
-
-Trusted configuration (setup/hook/flush/status/queue):
-  1. --config <path>
-  2. RAGFLOW_AGENT_MEMORY_CONFIG
-  3. <UserConfigDir>/ragflow/agent-memory/config.json
-Read commands (search-facts/search-messages/read-record) accept no --config
-override and always use the default trusted config plus local discovery.
-
-Environment overrides (setup/hook/flush/status/queue only):
-  RAGFLOW_HOST                 Legacy explicit remote Base URL
-  RAGFLOW_API_KEY              Legacy API key for explicit remote configs
-  RAGFLOW_AGENT_MEMORY_STATE_DIR  Local queue directory override
-  RAGFLOW_DSH_PLUGIN_SOURCE    Native DSH plugin source directory
-
-The Hook command is strictly local and never performs network I/O. There is no
-memory_add/CLI add command: agent memory records come only from host capture.
-Read commands discover the running local desktop instance dynamically and use
-the current shared trusted target selection (default_host when set; otherwise
-multiple readable hosts must point at the same memory). Model arguments and env
-overrides cannot choose a memory, URL or credential; --filter-host only filters
-source records in the search result.`)
-}
-
-func runMemoryFlushCLI(args []string, explicitConfigPath string, hasExplicitConfig bool, stdout, stderr io.Writer, env MemoryCLIEnv) int {
-	format := "json"
+	var (
+		explicitConfigPath string
+		hasExplicitConfig  bool
+		outputFormat       = "text"
+		outputSet          bool
+		wantHelp           bool
+		positionals        []string
+	)
 	for i := 0; i < len(args); i++ {
 		name, val, hasInline := strings.Cut(args[i], "=")
 		nextVal := func() (string, bool) {
@@ -198,53 +104,108 @@ func runMemoryFlushCLI(args []string, explicitConfigPath string, hasExplicitConf
 			return args[i], true
 		}
 		switch name {
-		case "--help", "-h":
-			printMemoryAgentCLIUsage(stdout)
-			return 0
+		case "--help", "-help", "-h":
+			wantHelp = true
 		case "--config":
 			v, ok := nextVal()
-			if !ok {
+			if !ok || strings.TrimSpace(v) == "" {
 				fmt.Fprintln(stderr, "Error: --config requires a file path.")
 				return 2
 			}
 			explicitConfigPath = v
 			hasExplicitConfig = true
-		case "--output":
+		case "-o", "--output":
 			v, ok := nextVal()
 			if !ok || (v != "json" && v != "text" && v != "plain") {
 				fmt.Fprintln(stderr, "Error: --output must be json or text.")
 				return 2
 			}
-			format = v
-		case "--batch":
-			v, ok := nextVal()
-			if !ok || strings.TrimSpace(v) == "" {
-				fmt.Fprintln(stderr, "Error: --batch requires a batch id.")
+			outputFormat = v
+			outputSet = true
+		default:
+			if strings.HasPrefix(args[i], "-") {
+				fmt.Fprintf(stderr, "Error: unknown flag %q.\n", name)
 				return 2
 			}
-		default:
-			fmt.Fprintf(stderr, "Error: unknown flush flag %q.\n", name)
-			return 2
+			positionals = append(positionals, args[i])
 		}
 	}
-	configPath, err := resolveMemoryConfigPath(explicitConfigPath, hasExplicitConfig, env)
-	if err != nil {
-		fmt.Fprintf(stderr, "Error: %s\n", memorypkg.RedactDiagnostic(err.Error()))
+	if len(positionals) == 0 {
+		fmt.Fprintln(stderr, "Error: missing command (expected: install-hook or uninstall-hook).")
 		return 2
 	}
-	if _, err := loadMemoryConfig(configPath); err != nil {
-		fmt.Fprintf(stderr, "Error: %s\n", memorypkg.RedactDiagnostic(err.Error()))
-		return 2
+	command := positionals[0]
+	subArgs := positionals[1:]
+	if command == "capture-memory" {
+		if wantHelp || outputSet || len(subArgs) != 1 {
+			fmt.Fprintln(stderr, "Error: invalid capture-memory invocation.")
+			return 2
+		}
+		host, err := memorypkg.NormalizeHost(subArgs[0])
+		if err != nil {
+			fmt.Fprintln(stderr, "Error: "+err.Message)
+			return 2
+		}
+		return runMemoryCaptureCLI(host, explicitConfigPath, hasExplicitConfig, stdout, stderr, env)
 	}
-	// Delivery is owned by the single Desktop spool consumer. The CLI command
-	// remains a local entry point: no network I/O and no retry scheduling.
-	summary := &agentFlushSummary{ManagedBy: "desktop-spool"}
-	if format == "json" {
-		encoded, _ := json.Marshal(summary)
-		fmt.Fprintln(stdout, string(encoded))
+	if wantHelp {
+		printMemoryAgentCLIUsage(stdout)
 		return 0
 	}
-	fmt.Fprintf(stdout, "Flush is managed by the Desktop spool consumer: sealed=%d uploaded=%d deduplicated=%d retry=%d frozen=%d quarantined=%d skipped=%d\n",
-		summary.SealedCount, summary.UploadedCount, summary.Deduplicated, summary.RetryCount, summary.FrozenCount, summary.QuarantinedCount, summary.SkippedCount)
-	return 0
+	if command != "install-hook" && command != "uninstall-hook" {
+		fmt.Fprintf(stderr, "Error: unknown command %q.\n", command)
+		return 2
+	}
+	if len(subArgs) == 0 {
+		fmt.Fprintf(stderr, "Error: %s requires <host>", command)
+		if command == "install-hook" {
+			fmt.Fprint(stderr, " <memory_id>")
+		}
+		fmt.Fprintln(stderr, ".")
+		return 2
+	}
+	host, hostErr := memorypkg.NormalizeHost(subArgs[0])
+	if hostErr != nil {
+		fmt.Fprintln(stderr, "Error: "+hostErr.Message)
+		return 2
+	}
+	switch command {
+	case "install-hook":
+		if len(subArgs) < 2 || strings.TrimSpace(subArgs[1]) == "" {
+			fmt.Fprintln(stderr, "Error: install-hook requires <host> <memory_id>.")
+			return 2
+		}
+		if len(subArgs) > 2 {
+			fmt.Fprintf(stderr, "Error: unexpected argument %q.\n", subArgs[2])
+			return 2
+		}
+		return runMemoryInstallHookCLI(host, strings.TrimSpace(subArgs[1]), explicitConfigPath, hasExplicitConfig, outputFormat, stdout, stderr, env)
+	case "uninstall-hook":
+		if len(subArgs) > 1 {
+			fmt.Fprintf(stderr, "Error: unexpected argument %q.\n", subArgs[1])
+			return 2
+		}
+		return runMemoryUninstallHookCLI(host, explicitConfigPath, hasExplicitConfig, outputFormat, stdout, stderr, env)
+	}
+	return 2
+}
+
+func printMemoryAgentCLIUsage(w io.Writer) {
+	fmt.Fprintln(w, `Usage:
+  ragflow-cli install-hook <host> <memory_id> [--config PATH] [--output text|json]
+  ragflow-cli uninstall-hook <host> [--config PATH] [--output text|json]
+
+Hosts: codex, dsh, workbuddy.
+
+The Hook records local agent turns into the private Spool and never performs
+network I/O. Memory reads use the generic filesystem commands:
+  ragflow-cli ls memories
+  ragflow-cli search "<query>" memories/<memory_id>[/facts|/sessions/messages]
+  ragflow-cli cat memories/<memory_id>/facts/<record_id>
+  ragflow-cli cat memories/<memory_id>/sessions/messages/<record_id>
+
+Trusted configuration:
+  1. --config <path>
+  2. RAGFLOW_AGENT_MEMORY_CONFIG
+  3. <UserConfigDir>/ragflow/agent-memory/config.json`)
 }

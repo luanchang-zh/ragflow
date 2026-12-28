@@ -351,7 +351,7 @@ func TestMemoryCapturePersistsRawWithoutModelAndIsIdempotent(t *testing.T) {
 		memoryStringParam(row["capture_key"]) == "" || memoryStringParam(row["payload_hash"]) == "" {
 		t.Fatalf("raw metadata missing: %+v", row)
 	}
-	rawID, _ := parseMemoryRecordID(receipt.ID)
+	rawID, _ := memorypkg.ParseRecordID(receipt.ID)
 	var tasks []entity.MemoryTask
 	if err := db.Where("memory_id = ?", "mem-1").Find(&tasks).Error; err != nil {
 		t.Fatal(err)
@@ -471,7 +471,7 @@ func TestMemoryCaptureFactsTaskDocumentVisibilityAndFailClosed(t *testing.T) {
 			}
 		}
 	}
-	rawID, _ := parseMemoryRecordID(receipt.ID)
+	rawID, _ := memorypkg.ParseRecordID(receipt.ID)
 	rawDocID := memoryRawSourceID("mem-1", rawID)
 	var stored storedRawCapture
 	if decodeErr := json.Unmarshal([]byte(memoryStringParam(eng.rows[rawDocID]["raw_input_json"])), &stored); decodeErr != nil {
@@ -735,7 +735,7 @@ func TestMemoryCaptureVectorizeTaskSuccessRetryAndExhaustion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("capture first: %+v", err)
 	}
-	firstID, _ := parseMemoryRecordID(first.ID)
+	firstID, _ := memorypkg.ParseRecordID(first.ID)
 	firstDocID := memoryRawSourceID("mem-1", firstID)
 	firstRow := cloneMemoryTestRow(eng.rows[firstDocID])
 	var vectorTask entity.MemoryTask
@@ -785,7 +785,7 @@ func TestMemoryCaptureVectorizeTaskSuccessRetryAndExhaustion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("capture second: %+v", err)
 	}
-	secondID, _ := parseMemoryRecordID(second.ID)
+	secondID, _ := memorypkg.ParseRecordID(second.ID)
 	secondDocID := memoryRawSourceID("mem-1", secondID)
 	var secondTask entity.MemoryTask
 	if err := db.Where("memory_id = ? AND source_id = ? AND kind = ?", "mem-1", secondID, entity.MemoryTaskKindVectorize).Take(&secondTask).Error; err != nil {
@@ -894,7 +894,7 @@ func TestMemoryCaptureReplayRepairsMissingTasksAndKeyScopes(t *testing.T) {
 
 func mustParseRawID(t *testing.T, raw string) int64 {
 	t.Helper()
-	id, ok := parseMemoryRecordID(raw)
+	id, ok := memorypkg.ParseRecordID(raw)
 	if !ok {
 		t.Fatalf("invalid raw id %q", raw)
 	}
@@ -933,7 +933,7 @@ func TestMemoryRetrieveHostOfflineRawVisibilityAndFactsDisabled(t *testing.T) {
 		t.Fatalf("empty-query recent host filter rows=%v code=%v err=%v", recent, code, err)
 	}
 	// Normal document status/forget fields hide withdrawn Raw rows.
-	codexID, _ := parseMemoryRecordID(codex.ID)
+	codexID, _ := memorypkg.ParseRecordID(codex.ID)
 	if ok, err := svc.UpdateMessageStatus(ctx, "mem-1", codexID, false); !ok || err != nil {
 		t.Fatalf("disable raw: ok=%t err=%v", ok, err)
 	}
@@ -970,7 +970,7 @@ func TestMemoryRetrieveHostOfflineRawVisibilityAndFactsDisabled(t *testing.T) {
 	if _, leaked := content["raw_input_json"]; leaked {
 		t.Fatalf("content response leaked raw_input_json: %v", content)
 	}
-	workID, _ := parseMemoryRecordID(workbuddy.ID)
+	workID, _ := memorypkg.ParseRecordID(workbuddy.ID)
 	content, getErr = svc.GetMessageContent(ctx, "mem-1", workID)
 	if getErr != nil || memoryStringParam(content["content"]) == "" {
 		t.Fatalf("visible hook content read = %v, err %v", content, getErr)

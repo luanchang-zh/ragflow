@@ -108,7 +108,8 @@ func parseToolResultValue(v any, out *normalizedToolResult, depth int) {
 		if ec != nil && (out.exitCode == nil || *out.exitCode == 0) {
 			out.exitCode = ec
 		}
-		if strings.TrimSpace(extractResultText(typed["stderr"])) != "" {
+		stderr := extractResultText(typed["stderr"])
+		if strings.TrimSpace(stderr) != "" {
 			out.hasStderr = true
 		}
 		if b := strings.TrimSpace(stringField(typed, "branch")); b != "" && out.branch == "" {
@@ -132,20 +133,11 @@ func parseToolResultValue(v any, out *normalizedToolResult, depth int) {
 				}
 			}
 		}
-		if _, hasStdout := typed["stdout"]; hasStdout {
-			before := out.text
-			appendResultText(out, extractResultText(typed["stdout"]))
-			appendResultText(out, extractResultText(typed["stderr"]))
-			if out.text != before {
-				return
-			}
-		}
-		if _, hasStderr := typed["stderr"]; hasStderr {
-			before := out.text
-			appendResultText(out, extractResultText(typed["stderr"]))
-			if out.text != before {
-				return
-			}
+		before := out.text
+		appendResultText(out, extractResultText(typed["stdout"]))
+		appendResultText(out, stderr)
+		if out.text != before {
+			return
 		}
 		if out.mcp && typed["content"] != nil {
 			if code := extractResultText(typed["code"]); code != "" {
@@ -186,8 +178,7 @@ func parseResultBlock(block any, out *normalizedToolResult, depth int) {
 	case string:
 		appendResultText(out, typed)
 	case map[string]any:
-		blockType := strings.ToLower(strings.TrimSpace(stringField(typed, "type")))
-		if blockType != "" && blockType != "text" && blockType != "input_text" && blockType != "output_text" && blockType != "message" {
+		if !isTextResultBlock(typed) {
 			parseToolResultValue(typed, out, depth+1)
 			return
 		}
@@ -221,6 +212,15 @@ func structuredResultValue(v any) bool {
 	return false
 }
 
+func isTextResultBlock(block map[string]any) bool {
+	switch strings.ToLower(strings.TrimSpace(stringField(block, "type"))) {
+	case "", "text", "input_text", "output_text", "message":
+		return true
+	default:
+		return false
+	}
+}
+
 func extractResultText(v any) string {
 	switch typed := v.(type) {
 	case nil:
@@ -244,8 +244,7 @@ func extractResultText(v any) string {
 		}
 		return strings.Join(parts, "\n")
 	case map[string]any:
-		blockType := strings.ToLower(strings.TrimSpace(stringField(typed, "type")))
-		if blockType != "" && blockType != "text" && blockType != "input_text" && blockType != "output_text" && blockType != "message" {
+		if !isTextResultBlock(typed) {
 			return ""
 		}
 		if text := extractResultText(typed["text"]); text != "" {
@@ -313,9 +312,6 @@ func inputSummary(input map[string]any) string {
 
 func extractExecutionItems(ev ToolEvent, allowWrap bool) []ExecutionItem {
 	input := ev.ToolInput
-	if input == nil {
-		input = map[string]any{}
-	}
 	name := strings.ToLower(strings.TrimSpace(ev.ToolName))
 	cwd := ev.CWD
 	res := normalizeToolResult(ev)
@@ -340,11 +336,10 @@ func extractExecutionItems(ev ToolEvent, allowWrap bool) []ExecutionItem {
 	for i := range paths {
 		paths[i] = NormalizeRelativePath(cwd, paths[i])
 	}
-	joinPath := strings.ToLower(strings.TrimSpace(path))
 
 	switch {
 	case name == "read" || name == "read_file" || name == "view_file" || name == "readfile" || name == "cat" || name == "read_text_file":
-		if joinPath == "" && len(paths) == 0 {
+		if strings.TrimSpace(path) == "" && len(paths) == 0 {
 			return nil
 		}
 		return []ExecutionItem{readExecutionItem(path, paths, res)}
@@ -371,7 +366,7 @@ func extractExecutionItems(ev ToolEvent, allowWrap bool) []ExecutionItem {
 			Symbols: stringSliceField(input, "symbols"), Diff: stringField(input, "diff", "patch"),
 			Error: resultError(res),
 		})}
-	case isShellTool(name):
+	case res.shell:
 		return shellExecutionItems(ev, input, res)
 	case name == "web_fetch" || name == "webfetch" || name == "fetch":
 		u := stringField(input, "url")
@@ -591,13 +586,10 @@ func shellExecutionItems(ev ToolEvent, input map[string]any, res normalizedToolR
 		})}
 	}
 	cmd = RedactText(cmd)
-	errorText := resultError(res)
-	output := res.text
-	summary := TruncateHeadTail(RedactText(output), 200)
 	item := ExecutionItem{
 		Command: cmd, Status: res.status, ExitCode: res.exitCode,
-		Error:   TruncateHeadTail(errorText, FailureOutputMaxRunes),
-		Summary: summary, Output: output,
+		Error: resultError(res), Output: res.text,
+		Summary: TruncateHeadTail(RedactText(res.text), 200),
 	}
 	if readOnlyShellCommand(cmd) != "" {
 		item.Type = "tool"
@@ -633,7 +625,7 @@ func finalizeShellItem(item ExecutionItem, res normalizedToolResult) ExecutionIt
 		item.FailedTests = extractFailedTests(res.text)
 	}
 	if item.Type == "test" || item.Type == "build" || item.Type == "dependency" || item.Type == "env_issue" || item.Type == "git" {
-		if executionFailed(ExecutionItem{Status: item.Status, ExitCode: item.ExitCode, Error: item.Error}) && strings.TrimSpace(item.Error) == "" && strings.TrimSpace(item.Output) != "" {
+		if executionFailed(item) && strings.TrimSpace(item.Error) == "" && strings.TrimSpace(item.Output) != "" {
 			item.Error = TruncateHeadTail(RedactText(item.Output), 200)
 		}
 	}

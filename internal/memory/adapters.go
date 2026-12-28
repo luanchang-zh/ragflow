@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
 )
 
 // Canonical event names consumed by the local queue.
@@ -39,30 +38,20 @@ const (
 )
 
 // Event is the host-independent hook event. Every field is derived from the
-// host's native event stream; transcript_path is deliberately absent and never
-// read.
+// host's event stream. Only Codex can supply a transcript path.
 type Event struct {
-	Host                 string          `json:"host"`
 	HookEventName        string          `json:"hook_event_name"`
 	SessionID            string          `json:"session_id"`
 	TurnID               string          `json:"turn_id,omitempty"`
 	CWD                  string          `json:"cwd,omitempty"`
 	Timestamp            string          `json:"timestamp,omitempty"`
 	Source               string          `json:"source,omitempty"`
-	Trigger              string          `json:"trigger,omitempty"`
 	Reason               string          `json:"reason,omitempty"`
 	Prompt               string          `json:"prompt,omitempty"`
-	ToolName             string          `json:"tool_name,omitempty"`
-	ToolUseID            string          `json:"tool_use_id,omitempty"`
-	ToolInput            map[string]any  `json:"tool_input,omitempty"`
-	ToolResponse         any             `json:"tool_response,omitempty"`
 	LastAssistantMessage string          `json:"last_assistant_message,omitempty"`
 	Progress             []string        `json:"progress,omitempty"`
-	IsError              bool            `json:"is_error,omitempty"`
 	AgentID              string          `json:"agent_id,omitempty"`
-	AgentType            string          `json:"agent_type,omitempty"`
 	Attachments          []Attachment    `json:"attachments,omitempty"`
-	EventSeq             int             `json:"event_seq,omitempty"`
 	Interrupted          bool            `json:"interrupted,omitempty"`
 	ToolCalls            []EventToolCall `json:"tool_calls,omitempty"`
 	Subagents            []EventSubagent `json:"subagents,omitempty"`
@@ -94,7 +83,7 @@ type EventSubagent struct {
 }
 
 // HostCapabilities documents each adapter's native integration source and
-// known differences. It is surfaced by `memory status`.
+// known differences.
 type HostCapabilities struct {
 	Host               string   `json:"host"`
 	Integration        string   `json:"integration"`
@@ -154,16 +143,58 @@ func NormalizeHostEvent(host string, raw []byte) (*Event, *Error) {
 	if err != nil {
 		return nil, err
 	}
-	switch canonical {
-	case HostCodex:
-		return normalizeCodex(raw)
-	case HostDSH:
-		return normalizeDSH(raw)
-	case HostWorkBuddy:
-		return normalizeWorkBuddy(raw)
-	default:
-		return nil, InvalidArgument("unsupported host")
+	m, decodeErr := decodeObject(raw)
+	if decodeErr != nil {
+		return nil, decodeErr
 	}
+	eventName, _ := m["hook_event_name"].(string)
+	// The DSH plugin emits canonical hook events after aggregating native
+	// session events. Only its terminal events carry paired tool calls.
+	if canonical == HostDSH {
+		if h := firstString(m, "host"); h != "" && h != HostDSH {
+			return nil, InvalidArgument("dsh adapter only accepts host=dsh records")
+		}
+		eventName = strings.TrimSpace(eventName)
+	}
+	mapped, ok := mapHookEventName(eventName)
+	if !ok {
+		return nil, InvalidArgument(fmt.Sprintf("unsupported %s hook_event_name %q", canonical, eventName))
+	}
+	ev := &Event{
+		HookEventName: mapped,
+		SessionID:     firstString(m, "session_id", "sessionId"),
+		Source:        firstString(m, "source"),
+		Reason:        firstString(m, "reason"),
+		Prompt:        firstString(m, "prompt"),
+		Progress:      stringSlice(m["progress"]),
+		Interrupted:   boolField(m, "interrupted"),
+		Attachments:   extractAttachments(m),
+	}
+	if mapped == EventUserPrompt && !isHumanEventSource(ev.Source) {
+		return nil, InvalidArgument("non-user injected prompt is not a human prompt")
+	}
+	if canonical == HostDSH {
+		ev.TurnID = firstString(m, "turn_id", "turnId")
+		ev.CWD = firstString(m, "cwd")
+		ev.Timestamp = firstString(m, "timestamp")
+		ev.AgentID = firstString(m, "agent_id")
+		ev.LastAssistantMessage = firstString(m, "last_assistant_message")
+		ev.ToolCalls = decodeEventToolCalls(m["tool_calls"])
+		ev.Subagents = decodeEventSubagents(m["subagents"])
+		return ev, nil
+	}
+	ev.CWD = firstString(m, "cwd", "workspace_cwd", "workspaceCwd")
+	ev.Timestamp = firstString(m, "timestamp", "created_at", "createdAt")
+	ev.AgentID = firstString(m, "agent_id", "agentId")
+	ev.LastAssistantMessage = firstString(m, "last_assistant_message", "lastAssistantMessage")
+	if canonical == HostWorkBuddy {
+		// WorkBuddy uses generation_id as its turn identifier.
+		ev.TurnID = firstString(m, "generation_id", "generationId")
+	} else {
+		ev.TurnID = firstString(m, "turn_id", "turnId")
+		ev.TranscriptPath = firstString(m, "transcript_path", "transcriptPath")
+	}
+	return ev, nil
 }
 
 func decodeObject(raw []byte) (map[string]any, *Error) {
@@ -179,269 +210,6 @@ func decodeObject(raw []byte) (map[string]any, *Error) {
 	return m, nil
 }
 
-func normalizeCodex(raw []byte) (*Event, *Error) {
-	m, err := decodeObject(raw)
-	if err != nil {
-		return nil, err
-	}
-	eventName, _ := m["hook_event_name"].(string)
-	return normalizeClaudeStyle(m, HostCodex, eventName, false)
-}
-
-func normalizeWorkBuddy(raw []byte) (*Event, *Error) {
-	m, err := decodeObject(raw)
-	if err != nil {
-		return nil, err
-	}
-	eventName, _ := m["hook_event_name"].(string)
-	return normalizeClaudeStyle(m, HostWorkBuddy, eventName, true)
-}
-
-// normalizeClaudeStyle handles Codex and WorkBuddy hook payloads. They share
-// the hook_event_name envelope but are kept as distinct adapters because
-// WorkBuddy carries generation_id and its desktop settings surface differs from
-// CodeBuddy CLI.
-func normalizeClaudeStyle(m map[string]any, host, eventName string, workBuddy bool) (*Event, *Error) {
-	mapped, ok := mapHookEventName(eventName)
-	if !ok {
-		return nil, InvalidArgument(fmt.Sprintf("unsupported %s hook_event_name %q", host, eventName))
-	}
-	ev := &Event{Host: host, HookEventName: mapped}
-	ev.SessionID = firstString(m, "session_id", "sessionId")
-	ev.CWD = firstString(m, "cwd", "workspace_cwd", "workspaceCwd")
-	ev.Timestamp = firstString(m, "timestamp", "created_at", "createdAt")
-	ev.Source = firstString(m, "source")
-	ev.Trigger = firstString(m, "trigger")
-	ev.Reason = firstString(m, "reason")
-	ev.Prompt = firstString(m, "prompt")
-	ev.ToolName = firstString(m, "tool_name", "toolName")
-	ev.ToolUseID = firstString(m, "tool_use_id", "toolUseId", "call_id", "callId")
-	ev.LastAssistantMessage = firstString(m, "last_assistant_message", "lastAssistantMessage")
-	ev.Progress = stringSlice(m["progress"])
-	ev.AgentID = firstString(m, "agent_id", "agentId")
-	ev.AgentType = firstString(m, "agent_type", "agentType")
-	ev.Interrupted = boolField(m, "interrupted")
-	ev.EventSeq = intFromAny(m["event_seq"])
-	if ev.TurnID == "" {
-		if workBuddy {
-			ev.TurnID = strings.TrimSpace(firstString(m, "generation_id", "generationId"))
-			if ev.TurnID == "" {
-				// WorkBuddy docs explicitly forbid substituting messageId or traceId.
-				ev.TurnID = ""
-			}
-		} else {
-			ev.TurnID = firstString(m, "turn_id", "turnId")
-		}
-	}
-	// transcript_path is intentionally ignored; no path is ever opened.
-	ev.ToolInput = decodeToolInput(m["tool_input"])
-	if !workBuddy {
-		ev.TranscriptPath = firstString(m, "transcript_path", "transcriptPath")
-	}
-	if v, ok := m["tool_response"]; ok {
-		ev.ToolResponse = v
-	}
-	if errText := firstString(m, "error", "error_message"); errText != "" {
-		if resp, ok := ev.ToolResponse.(map[string]any); ok {
-			if _, exists := resp["error"]; !exists {
-				resp["error"] = errText
-			}
-		} else if ev.ToolResponse == nil {
-			ev.ToolResponse = map[string]any{"error": errText}
-		}
-	}
-	if isErr := boolFromAny(m["is_error"]); isErr != nil {
-		ev.IsError = *isErr
-	}
-	if toolResponseIsError(ev.ToolResponse) {
-		ev.IsError = true
-	}
-	ev.Attachments = extractAttachments(m)
-	if ev.HookEventName == EventUserPrompt && !isHumanEventSource(ev.Source) {
-		return nil, InvalidArgument("non-user injected prompt is not a human prompt")
-	}
-	return ev, nil
-}
-
-// normalizeDSH accepts the normalized payload emitted by the native DSH
-// plugin. The plugin digests turn/multi-step session events into these records
-// and never reads a transcript file.
-func normalizeDSH(raw []byte) (*Event, *Error) {
-	m, err := decodeObject(raw)
-	if err != nil {
-		return nil, err
-	}
-	if h := firstString(m, "host"); h != "" && h != HostDSH {
-		return nil, InvalidArgument("dsh adapter only accepts host=dsh records")
-	}
-	ev := &Event{Host: HostDSH}
-	// Direct plugin record.
-	if name := firstString(m, "hook_event_name"); name != "" {
-		mapped, ok := mapHookEventName(name)
-		if !ok {
-			return nil, InvalidArgument(fmt.Sprintf("unsupported dsh hook_event_name %q", name))
-		}
-		ev.HookEventName = mapped
-		ev.SessionID = firstString(m, "session_id", "sessionId")
-		ev.TurnID = firstString(m, "turn_id", "turnId")
-		ev.CWD = firstString(m, "cwd")
-		ev.Timestamp = firstString(m, "timestamp")
-		ev.Source = firstString(m, "source")
-		ev.Trigger = firstString(m, "trigger")
-		ev.Reason = firstString(m, "reason")
-		ev.Prompt = firstString(m, "prompt")
-		ev.ToolName = firstString(m, "tool_name")
-		ev.ToolUseID = firstString(m, "tool_use_id")
-		ev.ToolInput = decodeToolInput(m["tool_input"])
-		ev.ToolResponse = m["tool_response"]
-		ev.LastAssistantMessage = firstString(m, "last_assistant_message")
-		ev.Progress = stringSlice(m["progress"])
-		ev.AgentID = firstString(m, "agent_id")
-		ev.AgentType = firstString(m, "agent_type")
-		ev.Interrupted = boolField(m, "interrupted")
-		ev.EventSeq = intFromAny(m["event_seq"])
-		if isErr := boolFromAny(m["is_error"]); isErr != nil {
-			ev.IsError = *isErr
-		}
-		if toolResponseIsError(ev.ToolResponse) {
-			ev.IsError = true
-		}
-		ev.Attachments = extractAttachments(m)
-		if ev.HookEventName == EventUserPrompt && !isHumanEventSource(ev.Source) {
-			return nil, InvalidArgument("dsh non-user injected prompt is not a human prompt")
-		}
-		ev.ToolCalls = decodeEventToolCalls(m["tool_calls"], ev.ToolResponse, ev.ToolName, ev.ToolUseID, ev.IsError)
-		ev.Subagents = decodeEventSubagents(m["subagents"])
-		if _, exists := m["interrupted"]; exists {
-			ev.Interrupted = boolField(m, "interrupted")
-		}
-		return ev, nil
-	}
-
-	// Raw DSH session event envelope: {session_id, cwd, event:{type,seq,time,data}}.
-	native, ok := m["event"].(map[string]any)
-	if !ok {
-		return nil, InvalidArgument("dsh event requires hook_event_name or an event envelope")
-	}
-	ev.SessionID = firstString(m, "session_id", "sessionId")
-	ev.CWD = firstString(m, "cwd")
-	ev.EventSeq = intFromAny(native["seq"])
-	if ts := intFromAny(native["time"]); ts > 0 {
-		ev.Timestamp = time.UnixMilli(int64(ts)).Format(time.RFC3339Nano)
-	}
-	data, _ := native["data"].(map[string]any)
-	eventType, _ := native["type"].(string)
-	switch eventType {
-	case "session/created":
-		ev.HookEventName = EventSessionStart
-		ev.Source = firstString(data, "source")
-	case "session/disposed":
-		ev.HookEventName = EventSessionEnd
-	case "turn/start":
-		if data != nil {
-			ev.TurnID = fmt.Sprint(data["turn"])
-		}
-		ev.HookEventName = "" // boundary only; queue derives turn identity from events
-		return nil, InvalidArgument("dsh turn/start is a boundary marker without a capturable payload")
-	case "user/message":
-		ev.HookEventName = EventUserPrompt
-		source, _ := data["source"].(map[string]any)
-		kind := ""
-		if source != nil {
-			kind, _ = source["kind"].(string)
-		}
-		if kind != "user" {
-			return nil, InvalidArgument("dsh non-user injected message is not a human prompt")
-		}
-		ev.Prompt = contentText(data["content"])
-		ev.Attachments = contentAttachments(data["content"])
-		ev.TurnID = fmt.Sprint(data["turn"])
-	case "assistant/message":
-		ev.HookEventName = EventStop
-		ev.TurnID = fmt.Sprint(data["turn"])
-		message, _ := data["message"].(map[string]any)
-		if message != nil {
-			ev.LastAssistantMessage = contentText(message["content"])
-			ev.Progress = stringSlice(m["progress"])
-		}
-		// Plugin suppresses intermediate steps; only a final assistant message
-		// should become Stop. If this arrives early the queue keeps it as a
-		// candidate and turn/end confirms completion.
-	case "tool/call":
-		ev.HookEventName = EventPreTool
-		ev.TurnID = fmt.Sprint(data["turn"])
-		ev.ToolName = firstString(data, "name")
-		ev.ToolUseID = firstString(data, "callId")
-		ev.ToolInput = decodeToolInput(data["arguments"])
-	case "tool/result":
-		ev.HookEventName = EventPostTool
-		ev.TurnID = fmt.Sprint(data["turn"])
-		ev.ToolName = firstString(data, "name", "tool_name", "toolName")
-		ev.ToolUseID = firstString(data, "callId", "call_id", "tool_use_id", "toolUseId")
-		message, _ := data["message"].(map[string]any)
-		if message != nil {
-			if ev.ToolName == "" {
-				ev.ToolName = firstString(message, "name", "tool_name", "toolName")
-				if source, _ := message["source"].(map[string]any); source != nil {
-					ev.ToolName = firstString(source, "name", "toolName")
-					if ev.ToolUseID == "" {
-						ev.ToolUseID = firstString(source, "callId", "call_id", "toolUseId")
-					}
-				}
-			}
-			if ev.ToolUseID == "" {
-				ev.ToolUseID = firstString(message, "toolCallId", "tool_call_id")
-			}
-			ev.ToolResponse = contentText(message["content"])
-			if isErr, ok := message["isError"].(bool); ok && isErr {
-				ev.IsError = true
-			}
-		}
-		if errVal, ok := data["error"]; ok && errVal != nil {
-			ev.IsError = true
-			switch errObj := errVal.(type) {
-			case map[string]any:
-				ev.ToolResponse = map[string]any{"error": firstString(errObj, "name", "code", "reason", "message")}
-			default:
-				ev.ToolResponse = map[string]any{"error": fmt.Sprint(errVal)}
-			}
-		}
-		if toolResponseIsError(ev.ToolResponse) {
-			ev.IsError = true
-		}
-	case "turn/end":
-		ev.HookEventName = EventStop
-		ev.TurnID = fmt.Sprint(data["turn"])
-		reason := ""
-		switch typed := data["reason"].(type) {
-		case string:
-			reason = typed
-		case map[string]any:
-			reason = firstString(typed, "kind")
-		}
-		ev.Reason = reason
-		if reason != "" && reason != "completed" && reason != "success" && reason != "stop" {
-			ev.HookEventName = EventInterrupt
-			ev.Interrupted = true
-		}
-		ev.LastAssistantMessage = firstString(m, "last_assistant_message")
-		ev.Progress = stringSlice(m["progress"])
-	case "compaction/start":
-		ev.HookEventName = EventPreCompact
-		ev.TurnID = fmt.Sprint(data["turn"])
-		ev.Trigger = "auto"
-	case "compaction/end":
-		ev.HookEventName = EventPostCompact
-		ev.TurnID = fmt.Sprint(data["turn"])
-		ev.Trigger = "auto"
-	case "step/start", "step/end", "assistant/attempt", "request/header", "request/context", "system/message", "developer/message", "session/title", "session/end-seed":
-		return nil, InvalidArgument("dsh log-only event is not capturable")
-	default:
-		return nil, InvalidArgument(fmt.Sprintf("unsupported dsh session event %q", eventType))
-	}
-	return ev, nil
-}
-
 func isHumanEventSource(source string) bool {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "", "user", "human":
@@ -451,16 +219,7 @@ func isHumanEventSource(source string) bool {
 	}
 }
 
-func decodeEventToolCalls(raw any, fallbackResponse any, fallbackTool, fallbackID string, fallbackError bool) []EventToolCall {
-	if raw == nil {
-		if fallbackTool == "" && fallbackID == "" {
-			return nil
-		}
-		return []EventToolCall{{
-			ToolName: fallbackTool, ToolUseID: fallbackID,
-			ToolResponse: fallbackResponse, IsError: fallbackError,
-		}}
-	}
+func decodeEventToolCalls(raw any) []EventToolCall {
 	list, _ := raw.([]any)
 	out := make([]EventToolCall, 0, len(list))
 	for _, item := range list {
@@ -659,61 +418,6 @@ func extractAttachments(m map[string]any) []Attachment {
 		if v, ok := m[key]; ok {
 			add(v)
 		}
-	}
-	return out
-}
-
-func contentText(content any) string {
-	switch typed := content.(type) {
-	case string:
-		return typed
-	case []any:
-		var parts []string
-		for _, block := range typed {
-			m, ok := block.(map[string]any)
-			if !ok {
-				continue
-			}
-			blockType, _ := m["type"].(string)
-			// Text blocks only: reasoning/thinking blocks are hidden internal
-			// reasoning and are excluded from capture.
-			if blockType == "text" || blockType == "input_text" || blockType == "output_text" || blockType == "" {
-				if text, ok := m["text"].(string); ok && text != "" {
-					parts = append(parts, text)
-				}
-			}
-		}
-		return strings.Join(parts, "\n")
-	default:
-		return ""
-	}
-}
-
-func contentAttachments(content any) []Attachment {
-	blocks, ok := content.([]any)
-	if !ok {
-		return nil
-	}
-	var out []Attachment
-	for _, block := range blocks {
-		m, ok := block.(map[string]any)
-		if !ok {
-			continue
-		}
-		blockType, _ := m["type"].(string)
-		if blockType != "image" && blockType != "file" && blockType != "attachment" && blockType != "document" {
-			continue
-		}
-		att := Attachment{
-			Count:    1,
-			Filename: firstString(m, "filename", "file_name", "name"),
-			MimeType: firstString(m, "mime_type", "mimeType", "mediaType"),
-			Note:     firstString(m, "note"),
-		}
-		if ContainsDisallowedAttachmentPayload(att.Filename) || strings.Contains(att.Filename, "://") {
-			att.Filename = ""
-		}
-		out = append(out, RedactAttachment(att))
 	}
 	return out
 }

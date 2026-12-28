@@ -100,6 +100,10 @@ The Virtual Filesystem provides a unified filesystem interface over RAGFlow's RE
 | `/datasets` | List all datasets |
 | `/datasets/{name}` | List documents in dataset (default behavior) |
 | `/datasets/{name}/{doc}` | Get document info |
+| `/memories` | List accessible memories (spaces) |
+| `/memories/{memory_id}` | List the `facts` and `sessions` directories |
+| `/memories/{memory_id}/facts` | List or search facts and observations |
+| `/memories/{memory_id}/sessions/messages` | List or search raw session messages |
 
 ### Commands
 
@@ -120,14 +124,23 @@ ls                              # List all datasets (default 10)
 ls -n 20                        # List 20 datasets
 ls datasets/kb1                 # List files in kb1 dataset
 ls datasets/kb1 -n 50           # List 50 files in kb1 dataset
+ls memories                     # List accessible memories
+ls memories/mem-1               # List facts and sessions for mem-1
+ls memories/mem-1/facts -n 20   # List facts/observations in mem-1
+ls memories/mem-1/sessions/messages -n 20  # List raw messages in mem-1
 ```
 
 #### `search [options]` - Search for content
 
-Semantic search in datasets.
+Semantic search in datasets or a Memory space.
 
 **Options:**
 - `-n, --number` - Number of top results to return (default: 10)
+- `search` requires a query followed by at most one path. Omitting the path
+  searches datasets. Memory paths accept `memories/{id}`, `memories/{id}/facts`
+  or `memories/{id}/sessions/messages`; cross-memory search (`memories`) is
+  rejected. Legacy Memory-only filters (`--filter-host`, `--agent-id`,
+  `--session-id`, `--user-id`, `--preview-chars`) are not accepted.
 
 **Output Formats:**
 - Default: JSON format
@@ -140,6 +153,9 @@ search "machine learning"                    # Search all datasets (JSON output)
 search "neural networks" datasets/kb1        # Search in kb1
 search "AI" datasets/kb1  --output plain     # Plain text output
 search "RAG" -n 20                           # Return 20 results
+search "preference" memories/mem-1           # Search mem-1 (server default types)
+search "preference" memories/mem-1/facts -n 5         # Facts and observations
+search "preference" memories/mem-1/sessions/messages  # Raw messages
 SEARCH 'machine learning' ON DATASETS 'kb1' 'kb2'
 SEARCH 'AI' ON DATASETS 'kb1' WITH top_k 1024 similarity_threshold 0.0 vector_similarity_weight 0.3 keyword true
 SEARCH 'AI' ON DATASETS 'kb1' WITH cross_languages ['Chinese']
@@ -153,7 +169,14 @@ Display document content (if available).
 ```bash
 cat myskills/doc.md   # Show content of doc.md file
 cat datasets/kb1/document.pdf   # Error: cannot display binary file content
+cat memories/mem-1/facts/9007199254740993   # Show complete fact/observation content
+cat memories/mem-1/sessions/messages/7      # Show complete raw message content
 ```
+
+Memory search results include a content preview, the exact record path and a
+score. `cat` accepts only a complete record path and fails on directories,
+missing records, or records whose ID, memory ID or message type does not match
+the requested path; large integer IDs are preserved exactly.
 
 ## Command Examples
 

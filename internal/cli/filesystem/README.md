@@ -21,24 +21,11 @@ user_id/
 .          └── ...
 └── memories/
     └── memory_id/
-        ├── sessions/
-        │   ├── messages/
-        │   ├── summaries/
-        │   │   └── session_id/
-        │   │       └── summary-{datetime}.md
-        │   └── tools/
-        │       └── session_id/
-        │           └── {tool_name}.md          # User level of memory on Tools usage
-        ├── users/
-        │   ├── profile.md
-        │   ├── preferences/
-        │   └── entities/
-        └── agents/
-            └── agent_space/
-                ├── tools/
-                │   └── {tool_name}.md          # Agent level of memory on Tools usage
-                └── skills/
-                    └── {skill_name}.md         # Agent level of memory on Skills usage
+        ├── facts/
+        │   └── {record_id}
+        └── sessions/
+            └── messages/
+                └── {record_id}
 ```
 
 
@@ -49,6 +36,33 @@ user_id/
 - `search <query> path` - Search content
 - `install-skill <space> <source> [options]` - Install a skill from multiple sources
 - `uninstall-skill <space> <skill-name>` - Uninstall a skill
+
+### Memory Filesystem Paths
+
+`ls memories` lists accessible memory spaces. `ls memories/<memory_id>` checks
+access and returns `facts` and `sessions`; `sessions` contains `messages`.
+`facts` and `sessions/messages` are searchable and readable leaf directories:
+
+```bash
+ls memories
+ls memories/<memory_id>
+ls memories/<memory_id>/facts -n 20
+ls memories/<memory_id>/sessions/messages -n 20
+search "query" memories/<memory_id> [-n 5]
+search "query" memories/<memory_id>/facts [-n 5]
+search "query" memories/<memory_id>/sessions/messages [-n 5]
+cat memories/<memory_id>/facts/<record_id>
+cat memories/<memory_id>/sessions/messages/<record_id>
+```
+
+Space search omits `types` (server default); `facts` searches
+`memory_facts`/`observation`, and `sessions/messages` searches `raw`. Searching
+`memories/<id>/sessions` without `messages` is rejected.
+The space path and its intermediate directories check memory access first;
+unauthorized or missing spaces fail without content. Cross-memory search
+(`search ... memories`) is rejected, as is searching a full record path.
+Record paths preserve large integer IDs. `cat` returns complete content and
+rejects directories, invalid paths, type mismatches and nonexistent records.
 
 ### Skill Management Commands
 

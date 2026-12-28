@@ -58,7 +58,7 @@ func TestResolveTrustedTranscriptPathAndCurrentTurnEvidence(t *testing.T) {
 	if evidence.UserInput != "first question" || evidence.AssistantResponse != "partial answer" || !evidence.Aborted || evidence.Completed {
 		t.Fatalf("turn-1 evidence = %+v", evidence)
 	}
-	if len(evidence.ToolCalls) != 1 || evidence.ToolCalls[0].CallID != "call-1" || evidence.ToolCalls[0].Name != "bash" || evidence.ToolCalls[0].Missing || !evidence.ToolCalls[0].IsError {
+	if len(evidence.ToolCalls) != 1 || evidence.ToolCalls[0].ToolUseID != "call-1" || evidence.ToolCalls[0].ToolName != "bash" || evidence.ToolCalls[0].ResultMissing || !evidence.ToolCalls[0].IsError {
 		t.Fatalf("dedup tool calls = %+v", evidence.ToolCalls)
 	}
 	second, err := ReadCodexTurnEvidence(resolved, "turn-2")

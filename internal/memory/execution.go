@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -179,8 +180,8 @@ func ValidateExecutionItem(item ExecutionItem, turnIdx, itemIdx int) *Error {
 // successful reads/searches and explicit anomalies follow the same boundary:
 // normal reads and no-match searches stay Raw-only, while failures and explicit
 // errors stay in Facts. Unknown tools are low-priority Facts evidence (they are
-// never classified as builds), and RAGFlow's own recall/read-record calls are
-// Raw-only in both current and historical contexts.
+// never classified as builds), and RAGFlow's own Memory MCP and filesystem CLI
+// reads are Raw-only in both current and historical contexts.
 func IncludeExecutionInFacts(item ExecutionItem) bool {
 	if IsSelfMemoryRecall(item) {
 		return false
@@ -232,8 +233,8 @@ func executionSucceeded(status string) bool {
 }
 
 // IsSelfMemoryRecall reports whether an execution item is RAGFlow's own
-// recall/read-record CLI or MCP call. Raw keeps its invocation and status; Facts
-// never includes its response or the call itself.
+// memories filesystem CLI or MCP recall call. Raw keeps its invocation and
+// status; Facts never includes its response or the call itself.
 func IsSelfMemoryRecall(item ExecutionItem) bool {
 	return isOwnMemoryToolName(item.Tool) || isOwnMemoryCommand(item.Command)
 }
@@ -250,39 +251,96 @@ func isOwnMemoryCommand(text string) bool {
 	if !strings.Contains(text, "ragflow") {
 		return false
 	}
-	position := 0
-	for _, token := range commandWords.FindAllString(text, -1) {
-		if strings.ContainsAny(token[:1], ";&|\n") {
-			position = 0
+	tokens := commandWords.FindAllString(text, -1)
+	for start := 0; start < len(tokens); {
+		if strings.ContainsAny(tokens[start][:1], ";&|\n") {
+			start++
 			continue
 		}
-		word := strings.Trim(token, "'\"")
-		switch position {
-		case 0:
-			if word == "env" || word == "command" || strings.Contains(word, "=") {
-				continue
-			}
-			base := strings.TrimSuffix(word[strings.LastIndexAny(word, "/\\")+1:], ".exe")
-			if base != "ragflow-cli" && base != "ragflow-desktop-cli" {
-				position = -1
-				continue
-			}
-			position++
-		case 1:
-			if word != "memory" {
-				position = -1
-				continue
-			}
-			position++
-		case 2:
-			switch word {
-			case "search-facts", "search-messages", "read-record":
-				return true
-			}
-			position = -1
+		end := start
+		for end < len(tokens) && !strings.ContainsAny(tokens[end][:1], ";&|\n") {
+			end++
 		}
+		if isOwnMemoryCommandSegment(tokens[start:end]) {
+			return true
+		}
+		start = end
 	}
 	return false
+}
+
+func isOwnMemoryCommandSegment(tokens []string) bool {
+	index := 0
+	for index < len(tokens) {
+		word := strings.Trim(tokens[index], "'\"")
+		if word == "env" || word == "command" || strings.Contains(word, "=") {
+			index++
+			continue
+		}
+		break
+	}
+	if index >= len(tokens) {
+		return false
+	}
+	word := strings.Trim(tokens[index], "'\"")
+	base := strings.TrimSuffix(word[strings.LastIndexAny(word, "/\\")+1:], ".exe")
+	if base != "ragflow-cli" && base != "ragflow-desktop-cli" {
+		return false
+	}
+	index++
+	for index < len(tokens) {
+		word = strings.Trim(tokens[index], "'\"")
+		if memoryCLIGlobalFlagTakesValue(word) {
+			index += 2
+			continue
+		}
+		if strings.HasPrefix(word, "-") {
+			index++
+			continue
+		}
+		break
+	}
+	if index >= len(tokens) {
+		return false
+	}
+	command := strings.Trim(tokens[index], "'\"")
+	index++
+	var positional []string
+	for index < len(tokens) {
+		word = strings.Trim(tokens[index], "'\"")
+		if memoryCLIGlobalFlagTakesValue(word) || word == "-n" || word == "--limit" || word == "--number" {
+			index += 2
+			continue
+		}
+		if strings.HasPrefix(word, "-") {
+			index++
+			continue
+		}
+		positional = append(positional, word)
+		index++
+	}
+	switch command {
+	case "ls", "list", "cat":
+		return len(positional) > 0 && isMemoriesRootPath(positional[0])
+	case "search":
+		return len(positional) > 1 && isMemoriesRootPath(positional[1])
+	default:
+		return false
+	}
+}
+
+func memoryCLIGlobalFlagTakesValue(word string) bool {
+	switch word {
+	case "-o", "--output", "-f", "--config", "-h", "--host", "-t", "--token", "-u", "--user", "-p", "--password", "-k", "--key":
+		return true
+	default:
+		return false
+	}
+}
+
+func isMemoriesRootPath(raw string) bool {
+	normalized := path.Clean("/" + strings.TrimSpace(strings.Trim(raw, "'\"")))
+	return normalized == "/memories" || strings.HasPrefix(normalized, "/memories/")
 }
 
 func singleLine(s string) string {
@@ -302,6 +360,16 @@ func RenderExecutionLine(item ExecutionItem) string {
 		item.FailedTests = nil
 	}
 	var parts []string
+	addField := func(label, value string) {
+		if value != "" {
+			parts = append(parts, label+singleLine(value))
+		}
+	}
+	addResult := func() {
+		addField("error: ", item.Error)
+		addField("summary: ", item.Summary)
+		addField("output: ", item.Output)
+	}
 	switch item.Type {
 	case "read":
 		paths := item.Paths
@@ -309,18 +377,8 @@ func RenderExecutionLine(item ExecutionItem) string {
 			paths = []string{item.Path}
 		}
 		parts = append(parts, singleLine(strings.Join(paths, ", ")))
-		if item.Status != "" {
-			parts = append(parts, "status: "+singleLine(item.Status))
-		}
-		if item.Error != "" {
-			parts = append(parts, "error: "+singleLine(item.Error))
-		}
-		if item.Summary != "" {
-			parts = append(parts, "summary: "+singleLine(item.Summary))
-		}
-		if item.Output != "" {
-			parts = append(parts, "output: "+singleLine(item.Output))
-		}
+		addField("status: ", item.Status)
+		addResult()
 	case "search":
 		qs := item.Queries
 		if len(qs) == 0 && item.Query != "" {
@@ -329,24 +387,12 @@ func RenderExecutionLine(item ExecutionItem) string {
 		if len(qs) > 0 {
 			parts = append(parts, singleLine(strings.Join(qs, ", ")))
 		}
-		if item.Scope != "" {
-			parts = append(parts, "scope: "+singleLine(item.Scope))
-		}
+		addField("scope: ", item.Scope)
 		if len(item.Paths) > 0 {
 			parts = append(parts, "paths: "+singleLine(strings.Join(item.Paths, ", ")))
 		}
-		if item.Status != "" {
-			parts = append(parts, "status: "+singleLine(item.Status))
-		}
-		if item.Error != "" {
-			parts = append(parts, "error: "+singleLine(item.Error))
-		}
-		if item.Summary != "" {
-			parts = append(parts, "summary: "+singleLine(item.Summary))
-		}
-		if item.Output != "" {
-			parts = append(parts, "output: "+singleLine(item.Output))
-		}
+		addField("status: ", item.Status)
+		addResult()
 	case "edit", "create":
 		s := singleLine(item.Path)
 		if item.Status != "" {
@@ -366,21 +412,15 @@ func RenderExecutionLine(item ExecutionItem) string {
 		if len(item.Symbols) > 0 {
 			parts = append(parts, "symbols: "+singleLine(strings.Join(item.Symbols, ", ")))
 		}
-		if item.Diff != "" {
-			parts = append(parts, "diff: "+singleLine(item.Diff))
-		}
-		if item.Error != "" {
-			parts = append(parts, "error: "+singleLine(item.Error))
-		}
+		addField("diff: ", item.Diff)
+		addField("error: ", item.Error)
 	case "delete":
 		s := singleLine(item.Path)
 		if item.Status != "" {
 			s += " (" + singleLine(item.Status) + ")"
 		}
 		parts = append(parts, s)
-		if item.Error != "" {
-			parts = append(parts, "error: "+singleLine(item.Error))
-		}
+		addField("error: ", item.Error)
 	case "move":
 		s := singleLine(item.FromPath) + " -> " + singleLine(item.ToPath)
 		if item.Status != "" {
@@ -400,12 +440,8 @@ func RenderExecutionLine(item ExecutionItem) string {
 		if len(item.Symbols) > 0 {
 			parts = append(parts, "symbols: "+singleLine(strings.Join(item.Symbols, ", ")))
 		}
-		if item.Diff != "" {
-			parts = append(parts, "diff: "+singleLine(item.Diff))
-		}
-		if item.Error != "" {
-			parts = append(parts, "error: "+singleLine(item.Error))
-		}
+		addField("diff: ", item.Diff)
+		addField("error: ", item.Error)
 	case "build", "test", "dependency":
 		head := singleLine(item.Status)
 		if item.ExitCode != nil {
@@ -415,15 +451,7 @@ func RenderExecutionLine(item ExecutionItem) string {
 		if len(item.FailedTests) > 0 {
 			parts = append(parts, "failed_tests: "+singleLine(strings.Join(item.FailedTests, ", ")))
 		}
-		if item.Error != "" {
-			parts = append(parts, "error: "+singleLine(item.Error))
-		}
-		if item.Summary != "" {
-			parts = append(parts, "summary: "+singleLine(item.Summary))
-		}
-		if item.Output != "" {
-			parts = append(parts, "output: "+singleLine(item.Output))
-		}
+		addResult()
 	case "git":
 		head := singleLine(item.Action)
 		if item.Status != "" {
@@ -433,24 +461,10 @@ func RenderExecutionLine(item ExecutionItem) string {
 			head += fmt.Sprintf(" [exit %d]", *item.ExitCode)
 		}
 		parts = append(parts, head)
-		if item.Branch != "" {
-			parts = append(parts, "branch: "+singleLine(item.Branch))
-		}
-		if item.Commit != "" {
-			parts = append(parts, "commit: "+singleLine(item.Commit))
-		}
-		if item.Command != "" {
-			parts = append(parts, "cmd: "+singleLine(item.Command))
-		}
-		if item.Error != "" {
-			parts = append(parts, "error: "+singleLine(item.Error))
-		}
-		if item.Summary != "" {
-			parts = append(parts, "summary: "+singleLine(item.Summary))
-		}
-		if item.Output != "" {
-			parts = append(parts, "output: "+singleLine(item.Output))
-		}
+		addField("branch: ", item.Branch)
+		addField("commit: ", item.Commit)
+		addField("cmd: ", item.Command)
+		addResult()
 	case "env_issue":
 		if item.Status != "" {
 			s := singleLine(item.Status)
@@ -459,18 +473,8 @@ func RenderExecutionLine(item ExecutionItem) string {
 			}
 			parts = append(parts, s)
 		}
-		if item.Command != "" {
-			parts = append(parts, "cmd: "+singleLine(item.Command))
-		}
-		if item.Error != "" {
-			parts = append(parts, "error: "+singleLine(item.Error))
-		}
-		if item.Summary != "" {
-			parts = append(parts, "summary: "+singleLine(item.Summary))
-		}
-		if item.Output != "" {
-			parts = append(parts, "output: "+singleLine(item.Output))
-		}
+		addField("cmd: ", item.Command)
+		addResult()
 	case "web_search":
 		qs := item.Queries
 		if len(qs) == 0 && item.Query != "" {
@@ -482,69 +486,35 @@ func RenderExecutionLine(item ExecutionItem) string {
 		if len(item.URLs) > 0 {
 			parts = append(parts, "urls: "+singleLine(strings.Join(item.URLs, ", ")))
 		}
-		if item.Status != "" {
-			parts = append(parts, "status: "+singleLine(item.Status))
-		}
-		if item.Error != "" {
-			parts = append(parts, "error: "+singleLine(item.Error))
-		}
-		if item.Output != "" {
-			parts = append(parts, "output: "+singleLine(item.Output))
-		}
+		addField("status: ", item.Status)
+		addField("error: ", item.Error)
+		addField("output: ", item.Output)
 	case "mcp":
 		parts = append(parts, "MCP "+singleLine(item.Tool)+" ("+singleLine(item.Status)+")")
-		if item.Input != "" {
-			parts = append(parts, "input: "+singleLine(item.Input))
-		}
-		if item.Summary != "" {
-			parts = append(parts, "reported result: "+singleLine(item.Summary))
-		}
-		if item.Error != "" {
-			parts = append(parts, "error: "+singleLine(item.Error))
-		}
-		if item.Output != "" {
-			parts = append(parts, "output: "+singleLine(item.Output))
-		}
+		addField("input: ", item.Input)
+		addField("reported result: ", item.Summary)
+		addField("error: ", item.Error)
+		addField("output: ", item.Output)
 	case "subagent":
 		label := singleLine(item.AgentType)
 		if label == "" {
 			label = "subagent"
 		}
 		parts = append(parts, label+" report ("+singleLine(item.Status)+")")
-		if item.Task != "" {
-			parts = append(parts, "task: "+singleLine(item.Task))
-		}
-		if item.Summary != "" {
-			parts = append(parts, "reported result: "+singleLine(item.Summary))
-		}
-		if item.Output != "" {
-			parts = append(parts, "reported evidence: "+singleLine(item.Output))
-		}
-		if item.Error != "" {
-			parts = append(parts, "error: "+singleLine(item.Error))
-		}
+		addField("task: ", item.Task)
+		addField("reported result: ", item.Summary)
+		addField("reported evidence: ", item.Output)
+		addField("error: ", item.Error)
 	case "user_decision":
-		if item.Question != "" {
-			parts = append(parts, "question: "+singleLine(item.Question))
-		}
+		addField("question: ", item.Question)
 		parts = append(parts, "decision: "+singleLine(item.Decision))
 	case "tool":
 		parts = append(parts, singleLine(item.Tool)+" ("+singleLine(item.Status)+")")
-		if item.Command != "" {
-			parts = append(parts, "cmd: "+singleLine(item.Command))
-		}
-		if item.Input != "" {
-			parts = append(parts, "input: "+singleLine(item.Input))
-		}
-		if item.Summary != "" {
-			parts = append(parts, "summary: "+singleLine(item.Summary))
-		}
-		if item.Error != "" {
-			parts = append(parts, "error: "+singleLine(item.Error))
-		}
-		if item.Output != "" {
-			parts = append(parts, "output: "+singleLine(item.Output))
-		}
+		addField("cmd: ", item.Command)
+		addField("input: ", item.Input)
+		addField("summary: ", item.Summary)
+		addField("error: ", item.Error)
+		addField("output: ", item.Output)
 	}
 	if item.RepeatCount >= 2 {
 		parts = append(parts, fmt.Sprintf("repeated x%d", item.RepeatCount))
@@ -579,38 +549,27 @@ func renderAttachmentsLine(atts []Attachment) string {
 // execution evidence and interruption status. Plain turns stay in the baseline
 // User Input / Agent Response shape.
 func RenderTranscript(turns []Turn) string {
+	return renderTranscript(turns, false)
+}
+
+// RenderFactsTranscript renders only the evidence eligible for Facts.
+func RenderFactsTranscript(turns []Turn) string {
+	return renderTranscript(turns, true)
+}
+
+func renderTranscript(turns []Turn, facts bool) string {
 	lines := make([]string, 0, len(turns)*4)
 	for _, turn := range turns {
 		if when := strings.TrimSpace(turn.ConversationAt); when != "" {
 			lines = append(lines, "Conversation time: "+when)
 		}
-		plain := len(turn.Execution) == 0 && turn.ExecutionOmitted == 0 && len(turn.Attachments) == 0 && len(turn.Progress) == 0 && turn.TurnStatus == ""
-		if plain {
-			lines = append(lines, "User Input: "+turn.UserInput, "Agent Response: "+turn.AgentResponse)
-			continue
-		}
 		if strings.TrimSpace(turn.UserInput) != "" || len(turn.Attachments) == 0 {
 			lines = append(lines, "User Input: "+turn.UserInput)
 		}
-		if len(turn.Attachments) > 0 {
-			if rendered := renderAttachmentsLine(turn.Attachments); rendered != "" {
-				lines = append(lines, "User Attachments: "+rendered)
-			}
-		}
-		if len(turn.Execution) > 0 || turn.ExecutionOmitted > 0 {
-			lines = append(lines, "Execution:")
-			for _, item := range turn.Execution {
-				lines = append(lines, "- "+RenderExecutionLine(item))
-			}
-			if turn.ExecutionOmitted > 0 {
-				lines = append(lines, fmt.Sprintf("- [omitted] %d execution item(s) omitted", turn.ExecutionOmitted))
-			}
-		}
-		if len(turn.Progress) > 0 {
-			lines = append(lines, "Assistant Progress:")
-			for _, p := range turn.Progress {
-				lines = append(lines, "- "+singleLine(p))
-			}
+		if facts {
+			lines = appendFactsEvidence(lines, turn.Execution)
+		} else {
+			lines = appendRawEvidence(lines, turn)
 		}
 		if turn.TurnStatus == TurnStatusInterrupted {
 			lines = append(lines, "Turn Status: interrupted")
@@ -622,41 +581,43 @@ func RenderTranscript(turns []Turn) string {
 	return strings.Join(lines, "\n")
 }
 
-// RenderFactsTranscript renders the Facts input. It keeps only persistent
-// execution evidence, drops attachment metadata, and never invents a final
-// answer for an interrupted turn.
-func RenderFactsTranscript(turns []Turn) string {
-	lines := make([]string, 0, len(turns)*4)
-	for _, turn := range turns {
-		if when := strings.TrimSpace(turn.ConversationAt); when != "" {
-			lines = append(lines, "Conversation time: "+when)
-		}
-		plain := len(turn.Execution) == 0 && turn.ExecutionOmitted == 0 && len(turn.Attachments) == 0 && len(turn.Progress) == 0 && turn.TurnStatus == ""
-		if plain {
-			lines = append(lines, "User Input: "+turn.UserInput, "Agent Response: "+turn.AgentResponse)
+func appendFactsEvidence(lines []string, items []ExecutionItem) []string {
+	hasEvidence := false
+	for _, item := range items {
+		if !IncludeExecutionInFacts(item) {
 			continue
 		}
-		if strings.TrimSpace(turn.UserInput) != "" {
-			lines = append(lines, "User Input: "+turn.UserInput)
-		}
-		var evidence []string
-		for _, item := range turn.Execution {
-			if IncludeExecutionInFacts(item) {
-				evidence = append(evidence, "- "+RenderExecutionLine(item))
-			}
-		}
-		if len(evidence) > 0 {
+		if !hasEvidence {
 			lines = append(lines, "Tool Evidence:")
-			lines = append(lines, evidence...)
+			hasEvidence = true
 		}
-		if turn.TurnStatus == TurnStatusInterrupted {
-			lines = append(lines, "Turn Status: interrupted")
-		}
-		if turn.TurnStatus != TurnStatusInterrupted || strings.TrimSpace(turn.AgentResponse) != "" {
-			lines = append(lines, "Agent Response: "+turn.AgentResponse)
+		lines = append(lines, "- "+RenderExecutionLine(item))
+	}
+	return lines
+}
+
+func appendRawEvidence(lines []string, turn Turn) []string {
+	if len(turn.Attachments) > 0 {
+		if rendered := renderAttachmentsLine(turn.Attachments); rendered != "" {
+			lines = append(lines, "User Attachments: "+rendered)
 		}
 	}
-	return strings.Join(lines, "\n")
+	if len(turn.Execution) > 0 || turn.ExecutionOmitted > 0 {
+		lines = append(lines, "Execution:")
+		for _, item := range turn.Execution {
+			lines = append(lines, "- "+RenderExecutionLine(item))
+		}
+		if turn.ExecutionOmitted > 0 {
+			lines = append(lines, fmt.Sprintf("- [omitted] %d execution item(s) omitted", turn.ExecutionOmitted))
+		}
+	}
+	if len(turn.Progress) > 0 {
+		lines = append(lines, "Assistant Progress:")
+		for _, progress := range turn.Progress {
+			lines = append(lines, "- "+singleLine(progress))
+		}
+	}
+	return lines
 }
 
 // FilterRenderedTranscriptForFacts is the fallback for prior raw rows without

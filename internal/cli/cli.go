@@ -93,6 +93,7 @@ type CommandLineConfig struct {
 	OutputFormat           OutputFormat
 	ShowVersion            bool
 	Command                *string
+	CommandArgs            []string
 }
 
 type AdminModeConfig struct {
@@ -290,18 +291,80 @@ func ParseArgs(args []string) (*CommandLineConfig, error) {
 
 	switch commandLineConfig.CLIMode {
 	case CommandMode:
-		for i := 0; i < len(args); i++ {
-			arg := args[i]
-			commandArgs = append(commandArgs, arg)
-		}
-
 		defaultApiServerConfig := &APIServerConfig{
 			UserName:     nil,
 			UserPassword: nil,
 			APIKey:       nil,
 		}
-
 		configFile := "rf.yml"
+		foundCommand := false
+		for i := 0; i < len(args); i++ {
+			arg := args[i]
+			switch arg {
+			case "-o", "--output":
+				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+					return nil, fmt.Errorf("missing value for %s", arg)
+				}
+				i++
+				continue
+			case "-v", "--verbose", "--help", "-help", "--version", "-V":
+				continue
+			case "-f", "--config":
+				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+					return nil, fmt.Errorf("missing value for %s", arg)
+				}
+				configFile = args[i+1]
+				if !filepath.IsAbs(configFile) {
+					if absPath, err := filepath.Abs(configFile); err == nil {
+						configFile = absPath
+					}
+				}
+				i++
+				continue
+			case "-h", "--host":
+				if !foundCommand && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+					h, port, err := parseHostPort(args[i+1])
+					if err != nil {
+						return nil, fmt.Errorf("invalid host format: %w", err)
+					}
+					defaultApiServerConfig.IP = h
+					defaultApiServerConfig.Port = port
+					i++
+					continue
+				}
+			case "-t", "--token":
+				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+					return nil, fmt.Errorf("missing value for %s", arg)
+				}
+				defaultApiServerConfig.APIKey = &args[i+1]
+				i++
+				continue
+			case "-u", "--user":
+				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+					return nil, fmt.Errorf("missing value for %s", arg)
+				}
+				defaultApiServerConfig.UserName = &args[i+1]
+				i++
+				continue
+			case "-p", "--password":
+				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+					return nil, fmt.Errorf("missing value for %s", arg)
+				}
+				defaultApiServerConfig.UserPassword = &args[i+1]
+				i++
+				continue
+			case "-k", "--key":
+				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+					return nil, fmt.Errorf("missing value for %s", arg)
+				}
+				defaultApiServerConfig.KeyFile = &args[i+1]
+				i++
+				continue
+			}
+			commandArgs = append(commandArgs, arg)
+			foundCommand = true
+		}
+		commandLineConfig.CommandArgs = commandArgs
 		APIClientConfig, err := ReadAPIServerConfig(defaultApiServerConfig, configFile)
 		if err != nil {
 			return nil, err
@@ -730,15 +793,10 @@ Commands:
     install-skill <space> <path|url> [options]  Install a skill from local path or remote URL
     uninstall-skill <space> <skill-name>         Remove an installed skill
     search skills -q <query> [--space space1]   Search skills in a space
-  Agent Memory commands (trusted config, Hook strictly local):
-    memory setup --agent-host codex|dsh|workbuddy --memory-id ID [--mode read_capture|read_only|disabled]
-    memory hook --host codex|dsh|workbuddy < event.json
-    memory flush
-    memory status
-    memory queue list|retry|discard
-    memory search-facts [query] [--limit N] [--preview-chars N] [--filter-host HOST] [--agent-id ID] [--session-id ID] [--user-id ID] [--output json|plain]
-    memory search-messages [query] [--limit N] [--preview-chars N] [--filter-host HOST] [--agent-id ID] [--session-id ID] [--user-id ID] [--output json|plain]
-    memory read-record <id> [--output json|plain]
+  Agent Memory hooks (trusted config, Hook strictly local):
+    install-hook <host> <memory_id>
+    uninstall-hook <host>
+  Memory reads use filesystem commands: ls memories, search "<query>" memories/<memory_id>, cat <record-path>.
   If no command is provided, CLI runs in interactive mode.`)
 }
 
@@ -874,6 +932,7 @@ func (c *CLI) setFilesystemClient(client *HTTPClient) {
 	engine.RegisterProvider(filesystem.NewDatasetProvider(adapter))
 	engine.RegisterProvider(filesystem.NewFileProvider(adapter))
 	engine.RegisterProvider(filesystem.NewSkillProvider(adapter))
+	engine.RegisterProvider(filesystem.NewMemoryProvider(adapter))
 	c.ContextEngine = engine
 }
 
@@ -1296,6 +1355,20 @@ func (c *CLI) RunSingleCommand(command *string) error {
 	// Ensure cleanup is called on exit to restore terminal settings
 	defer c.Cleanup()
 
+	if len(c.Config.CommandArgs) > 0 {
+		switch c.Config.CommandArgs[0] {
+		case "ls", "list", "search", "cat":
+			result, err := c.executeFilesystemCaptured(c.Config.CommandArgs)
+			if result != nil {
+				result.PrintOut()
+			}
+			return err
+		}
+	}
+	if command == nil {
+		return fmt.Errorf("no command provided")
+	}
+
 	// Execute the command
 	if err := c.execute(*command); err != nil {
 		return err
@@ -1343,7 +1416,7 @@ func (c *CLI) GetPublicKeyPEM() ([]byte, error) {
 func printSearchHelp() {
 	help := `Search command usage: search <query> [path] [-n number]
 
-Search for content in datasets or skills.
+Search for content in datasets, skills or memories.
 
 Arguments:
   <query>                Search query (required)
@@ -1352,9 +1425,13 @@ Arguments:
                          Supports:
                            - 'datasets' (all datasets)
                            - 'datasets/<kb_name>' (specific dataset)
+                           - 'memories/<memory_id>' (default memory retrieval)
+                           - 'memories/<memory_id>/facts' (facts and observations)
+                           - 'memories/<memory_id>/sessions/messages' (raw records)
                            - 'skills' (default skill space)
                            - 'skills/<space_name>' (specific skill space)
                          Example: skills/space1
+                         Searching all 'memories' at once is not supported.
 
 Options:
   -n, --number <num>     Number of results to return (default: 10)
@@ -1367,6 +1444,8 @@ Output:
 Examples:
   search "neural networks"                          # Search all datasets
   search "AI" datasets/kb1                          # Search in kb1
+  search "preference" memories/mem-1                # Search a memory space
+  search "preference" memories/mem-1/facts -n 5     # Facts and observations
   search "RAG" skills/space1 -n 20                    # Search skills in hub1, return 20 results
   search "data processing" skills                   # Search skills (default space)
 

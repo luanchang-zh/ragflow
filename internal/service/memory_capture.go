@@ -315,7 +315,7 @@ func (s *MemoryService) findCapturedRawByKey(ctx context.Context, mem *entity.Me
 		}
 		id, ok := memoryRecordNumericID(chunk)
 		if !ok || id <= 0 {
-			if parsed, parsedOK := parseMemoryRecordID(memoryRecordIDString(chunk, 0)); parsedOK {
+			if parsed, parsedOK := memorypkg.ParseRecordID(memoryRecordIDString(chunk, 0)); parsedOK {
 				id, ok = parsed, true
 			}
 		}

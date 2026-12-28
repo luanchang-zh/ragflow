@@ -100,17 +100,14 @@ func (c *SpoolConsumer) scanAndLog(ctx context.Context) {
 }
 
 type SpoolScanResult struct {
-	CreatedBatches    int `json:"created_batches"`
-	Confirmed         int `json:"confirmed"`
-	Deduplicated      int `json:"deduplicated"`
-	Retry             int `json:"retry"`
-	Rejected          int `json:"rejected"`
-	SkippedTurns      int `json:"skipped_turns"`
-	InvalidTurns      int `json:"invalid_turns"`
-	ExpiredTurns      int `json:"expired_turns"`
-	ExpiredBatches    int `json:"expired_batches"`
-	ConfirmedCleanups int `json:"confirmed_cleanups"`
-	SnapshotPruned    int `json:"snapshot_pruned"`
+	CreatedBatches int `json:"created_batches"`
+	Confirmed      int `json:"confirmed"`
+	Retry          int `json:"retry"`
+	Rejected       int `json:"rejected"`
+	SkippedTurns   int `json:"skipped_turns"`
+	InvalidTurns   int `json:"invalid_turns"`
+	ExpiredTurns   int `json:"expired_turns"`
+	ExpiredBatches int `json:"expired_batches"`
 }
 
 func (c *SpoolConsumer) now() time.Time {
@@ -139,9 +136,7 @@ func (c *SpoolConsumer) ScanOnce(ctx context.Context) (SpoolScanResult, error) {
 		return res, err
 	}
 	now := c.now()
-	if pruned, pruneErr := store.PruneSnapshots(now); pruneErr == nil {
-		res.SnapshotPruned = pruned
-	}
+	_ = store.PruneSnapshots(now)
 	store.PruneSessionEnded(now)
 
 	manifests, err := loadSpoolManifests(store)
@@ -155,56 +150,29 @@ func (c *SpoolConsumer) ScanOnce(ctx context.Context) (SpoolScanResult, error) {
 		return manifests[i].CreatedAt.Before(manifests[j].CreatedAt)
 	})
 
-	// Confirmed manifests only need idempotent cleanup. Pending manifests stay
-	// referenced even while failing so their members are never regrouped.
-	var pending []*SpoolManifest
+	// Keep members reserved until their manifest has been removed, including
+	// when a cleanup stops partway through.
 	referenced := map[string]bool{}
 	for _, manifest := range manifests {
 		switch manifest.State {
 		case SpoolStateConfirmed:
-			if cleanupSpoolManifest(store, manifest) {
-				res.ConfirmedCleanups++
+			if store.RemoveBatch(manifest) == nil {
 				continue
 			}
-			// A partial cleanup must finish before any remaining member can
-			// be considered by a later planner.
-			for _, member := range manifest.Members {
-				referenced[member.File] = true
-			}
-			continue
 		case SpoolStatePending, SpoolStateRejected:
-			for _, member := range manifest.Members {
-				referenced[member.File] = true
+			if manifest.OldestCompletedAt.Add(SpoolPendingMaxAge).Before(now) {
+				if store.RemoveBatch(manifest) == nil {
+					res.ExpiredBatches++
+					continue
+				}
+			} else if manifest.State == SpoolStatePending {
+				c.attemptManifest(ctx, store, cfg, manifest, &res)
 			}
 		default:
-			// Unknown state is a corrupt manifest: keep it referenced only via
-			// its members if readable, but never deliver it.
-			manifest.State = SpoolStateRejected
-			manifest.LastReason = "unknown_manifest_state"
-			manifest.UpdatedAt = now
-			if err := store.SaveManifest(manifest); err != nil {
-				return res, err
-			}
-			for _, member := range manifest.Members {
-				referenced[member.File] = true
-			}
+			markSpoolRejected(store, manifest, "unknown_manifest_state")
 		}
-	}
-	for _, manifest := range manifests {
-		if manifest.State != SpoolStatePending && manifest.State != SpoolStateRejected {
-			continue
-		}
-		if spoolManifestExpired(manifest, now) {
-			for _, member := range manifest.Members {
-				_ = store.RemoveTurnFile(member.File)
-			}
-			_ = store.RemoveManifest(manifest.BatchID)
-			res.ExpiredBatches++
-			deleteReferenced(referenced, manifest)
-			continue
-		}
-		if manifest.State == SpoolStatePending {
-			pending = append(pending, manifest)
+		for _, member := range manifest.Members {
+			referenced[member.File] = true
 		}
 	}
 
@@ -212,8 +180,8 @@ func (c *SpoolConsumer) ScanOnce(ctx context.Context) (SpoolScanResult, error) {
 	if err != nil {
 		return res, err
 	}
-	groups := map[string][]spoolTurnItem{}
-	groupOrder := []string{}
+	groups := map[spoolGroup][]spoolBatchTurn{}
+	var groupOrder []spoolGroup
 	for _, name := range turnNames {
 		if referenced[name] {
 			continue
@@ -229,52 +197,48 @@ func (c *SpoolConsumer) ScanOnce(ctx context.Context) (SpoolScanResult, error) {
 			res.ExpiredTurns++
 			continue
 		}
-		key := turn.Target.GroupKey() + "\x00" + turn.Source.SessionID + "\x00" + turn.Source.AgentID + "\x00" + turn.Source.UserID
+		key := turn.group()
 		if _, exists := groups[key]; !exists {
 			groupOrder = append(groupOrder, key)
 		}
-		groups[key] = append(groups[key], spoolTurnItem{file: name, turn: turn})
+		groups[key] = append(groups[key], spoolBatchTurn{turn: turn, member: SpoolManifestMember{File: name, TurnID: turn.TurnID}})
 	}
-	sort.Strings(groupOrder)
 	for _, key := range groupOrder {
 		sort.SliceStable(groups[key], func(i, j int) bool {
 			a, b := groups[key][i], groups[key][j]
 			if !a.turn.CompletedAt.Equal(b.turn.CompletedAt) {
 				return a.turn.CompletedAt.Before(b.turn.CompletedAt)
 			}
-			if a.turn.ConversationAt != b.turn.ConversationAt {
-				return a.turn.ConversationAt < b.turn.ConversationAt
+			if a.turn.Turn.ConversationAt != b.turn.Turn.ConversationAt {
+				return a.turn.Turn.ConversationAt < b.turn.Turn.ConversationAt
 			}
 			return a.turn.TurnID < b.turn.TurnID
 		})
-	}
-
-	// Existing frozen batches are attempted first, in creation order. A
-	// retryable failure is left pending and does not stop later batches.
-	for _, manifest := range pending {
-		attemptSpoolManifest(ctx, store, cfg, manifest, &res, c)
-	}
-
-	// Freeze newly eligible turns. Each group is planned independently and
-	// never mixed with another target or session.
-	for _, key := range groupOrder {
-		created := planGroup(store, cfg, groups[key], now, &res)
+		created := c.planGroup(store, cfg, groups[key], now, &res)
 		for _, manifest := range created {
 			res.CreatedBatches++
-			attemptSpoolManifest(ctx, store, cfg, manifest, &res, c)
+			c.attemptManifest(ctx, store, cfg, manifest, &res)
 		}
 	}
 	return res, nil
 }
 
-type spoolTurnItem struct {
-	file string
-	turn SpoolTurn
+type spoolBatchTurn struct {
+	turn   SpoolTurn
+	member SpoolManifestMember
 }
 
-type plannedSpoolTurn struct {
-	item   spoolTurnItem
-	member SpoolManifestMember
+type spoolGroup struct {
+	target    SpoolTarget
+	sessionID string
+}
+
+func (turn SpoolTurn) group() spoolGroup {
+	return spoolGroup{target: turn.Target, sessionID: turn.SessionID}
+}
+
+func (manifest SpoolManifest) group() spoolGroup {
+	return spoolGroup{target: manifest.Target, sessionID: manifest.SessionID}
 }
 
 func loadSpoolManifests(store *SpoolStore) ([]*SpoolManifest, error) {
@@ -297,75 +261,72 @@ func loadSpoolManifests(store *SpoolStore) ([]*SpoolManifest, error) {
 	return out, nil
 }
 
-func deleteReferenced(referenced map[string]bool, manifest *SpoolManifest) {
-	for _, member := range manifest.Members {
-		delete(referenced, member.File)
-	}
-}
-
-func spoolManifestExpired(manifest *SpoolManifest, now time.Time) bool {
-	if manifest.CreatedAt.IsZero() {
-		return true
-	}
-	return manifest.CreatedAt.Add(SpoolPendingMaxAge).Before(now)
-}
-
-func planGroup(store *SpoolStore, cfg *FileConfig, items []spoolTurnItem, now time.Time, res *SpoolScanResult) []*SpoolManifest {
+func (c *SpoolConsumer) planGroup(store *SpoolStore, cfg *FileConfig, items []spoolBatchTurn, now time.Time, res *SpoolScanResult) []*SpoolManifest {
 	if len(items) == 0 {
 		return nil
 	}
 	flushTurns := min(cfg.FlushTurns, SpoolMaxBatchTurns)
 	idle := time.Duration(cfg.FlushIdleMinutes) * time.Minute
-	maxBytes := cfg.MaxRequestBytes
-	host := items[0].turn.Target.Host
-	sessionID := items[0].turn.Source.SessionID
-	ended := cfg.SessionEndFlushEnabled() && store.SessionEnded(host, sessionID)
+	group := items[0].turn.group()
+	ended := cfg.SessionEndFlushEnabled() && store.SessionEnded(group.target.Host, group.sessionID)
 	idleDue := !items[len(items)-1].turn.CompletedAt.Add(idle).After(now)
 
+	request := group.request(spoolBatchKey(items[:1]))
+	request.Messages = []Turn{items[0].turn.Turn}
+	if ValidateCaptureRequest(&request) != nil {
+		for _, item := range items {
+			_ = store.RemoveTurnFile(item.member.File)
+			res.SkippedTurns++
+		}
+		return nil
+	}
+	// The request envelope and key length are fixed within a group. The
+	// remaining bytes are the encoded turns and the commas between them.
+	request.Messages = []Turn{}
+	envelope, err := json.Marshal(request)
+	if err != nil {
+		return nil
+	}
+	maxTurnBytes := cfg.MaxRequestBytes - len(envelope)
+
 	var (
-		created []*SpoolManifest
-		current []plannedSpoolTurn
-		chars   int
+		created   []*SpoolManifest
+		current   []spoolBatchTurn
+		chars     int
+		bodyBytes int
 	)
 	flushCurrent := func() {
 		if len(current) == 0 {
 			return
 		}
-		manifest := buildSpoolManifest(items[0].turn.Target, items[0].turn.Source, current, now)
+		manifest := buildSpoolManifest(current, c.now())
 		if err := store.SaveManifest(manifest); err == nil {
 			created = append(created, manifest)
 		}
 		current = nil
 		chars = 0
+		bodyBytes = 0
 	}
 
 	for _, item := range items {
-		if len(current) > 0 {
-			trial := append(append([]plannedSpoolTurn(nil), current...), plannedSpoolTurn{item: item})
-			key := spoolBatchIdempotencyKey(current[0].item.turn.Target, current[0].item.turn.Source, plannedFiles(trial))
-			if !validSpoolRequest(trial, key, maxBytes) {
-				flushCurrent()
-			}
+		size := spoolTurnBytes(item.turn.Turn)
+		if len(current) > 0 && bodyBytes+1+size > maxTurnBytes {
+			flushCurrent()
 		}
-		if len(current) == 0 {
-			fitted, member, ok := fitSpoolTurn(item, items[0].turn.Target, items[0].turn.Source, maxBytes)
-			if !ok {
-				_ = store.RemoveTurnFile(item.file)
+		if size > maxTurnBytes {
+			size = fitSpoolTurn(&item, maxTurnBytes)
+			if size == 0 {
+				_ = store.RemoveTurnFile(item.member.File)
 				res.SkippedTurns++
 				continue
 			}
-			item.turn = fitted
-			current = append(current, plannedSpoolTurn{item: item, member: member})
-			chars = EstimateTurnRunes(fitted.Turn)
-		} else {
-			chars += EstimateTurnRunes(item.turn.Turn)
-			current = append(current, plannedSpoolTurn{
-				item: item,
-				member: SpoolManifestMember{
-					File: item.file, TurnID: item.turn.TurnID,
-				},
-			})
 		}
+		if len(current) > 0 {
+			bodyBytes++
+		}
+		bodyBytes += size
+		current = append(current, item)
+		chars += EstimateTurnRunes(trimSpoolEvidence(item))
 		if len(current) >= flushTurns || chars >= cfg.FlushChars {
 			flushCurrent()
 		}
@@ -376,33 +337,30 @@ func planGroup(store *SpoolStore, cfg *FileConfig, items []spoolTurnItem, now ti
 	return created
 }
 
-func plannedFiles(members []plannedSpoolTurn) []string {
-	files := make([]string, 0, len(members))
+func spoolBatchKey(members []spoolBatchTurn) string {
+	first := members[0].turn
+	target := first.Target
+	parts := make([]string, 0, 8+len(members))
+	parts = append(parts, target.InstanceID, target.ServerURL, target.Identity, target.MemoryID,
+		target.Host, target.AgentID, target.UserID, first.SessionID)
 	for _, member := range members {
-		files = append(files, member.item.file)
+		parts = append(parts, member.member.File)
 	}
-	return files
+	return "batch:" + spoolKeyHash(parts...)
 }
 
-func spoolBatchIdempotencyKey(target SpoolTarget, source SpoolSource, files []string) string {
-	parts := []string{"batch", target.GroupKey(), source.SessionID, source.AgentID, source.UserID}
-	parts = append(parts, files...)
-	return "batch:" + SpoolKeyHash(parts...)
-}
-
-func buildSpoolManifest(target SpoolTarget, source SpoolSource, members []plannedSpoolTurn, now time.Time) *SpoolManifest {
-	files := plannedFiles(members)
-	key := spoolBatchIdempotencyKey(target, source, files)
-	batchID := "b-" + SpoolKeyHash("batch-id", target.GroupKey(), source.SessionID, source.AgentID, source.UserID, strings.Join(files, "\x00"))
+func buildSpoolManifest(members []spoolBatchTurn, now time.Time) *SpoolManifest {
+	first := members[0].turn
+	key := spoolBatchKey(members)
 	manifest := &SpoolManifest{
-		Version:        SpoolVersion,
-		BatchID:        batchID,
-		IdempotencyKey: key,
-		Target:         target,
-		Source:         source,
-		State:          SpoolStatePending,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		BatchID:           "b-" + spoolKeyHash(key),
+		IdempotencyKey:    key,
+		Target:            first.Target,
+		SessionID:         first.SessionID,
+		State:             SpoolStatePending,
+		CreatedAt:         now,
+		OldestCompletedAt: first.CompletedAt,
+		Members:           make([]SpoolManifestMember, 0, len(members)),
 	}
 	for _, member := range members {
 		manifest.Members = append(manifest.Members, member.member)
@@ -410,209 +368,148 @@ func buildSpoolManifest(target SpoolTarget, source SpoolSource, members []planne
 	return manifest
 }
 
-func fitSpoolTurn(item spoolTurnItem, target SpoolTarget, source SpoolSource, maxBytes int) (SpoolTurn, SpoolManifestMember, bool) {
-	member := SpoolManifestMember{File: item.file, TurnID: item.turn.TurnID}
-	trial := []plannedSpoolTurn{{item: item, member: member}}
-	key := spoolBatchIdempotencyKey(target, source, []string{item.file})
-	if validSpoolRequest(trial, key, maxBytes) {
-		return item.turn, member, true
-	}
-	// First drop only progress.
-	withoutProgress := item.turn
-	withoutProgress.Turn.Progress = nil
-	member.TrimProgress = true
-	trial[0].item.turn = withoutProgress
-	trial[0].member = member
-	if validSpoolRequest(trial, key, maxBytes) {
-		return withoutProgress, member, true
-	}
-	// Then trim only execution evidence while preserving the complete Q&A.
-	execLen := len(item.turn.Turn.Execution)
-	for keep := execLen - 1; keep >= 0; keep-- {
-		trimmed := withoutProgress
-		trimmed.Turn.Execution = nil
-		if keep > 0 {
-			trimmed.Turn.Execution = append([]ExecutionItem(nil), item.turn.Turn.Execution[execLen-keep:]...)
-		}
-		trimmed.Turn.ExecutionOmitted += execLen - keep
-		keepCopy := keep
-		member.KeepExecution = &keepCopy
-		trial[0].item.turn = trimmed
-		trial[0].member = member
-		if validSpoolRequest(trial, key, maxBytes) {
-			return trimmed, member, true
-		}
-	}
-	return SpoolTurn{}, SpoolManifestMember{}, false
+func spoolTurnBytes(turn Turn) int {
+	encoded, _ := json.Marshal(turn)
+	return len(encoded)
 }
 
-func validSpoolRequest(trial []plannedSpoolTurn, key string, maxBytes int) bool {
-	req, ok := buildSpoolCaptureRequest(trial, key)
-	if !ok {
-		return false
+func fitSpoolTurn(item *spoolBatchTurn, maxBytes int) int {
+	// Keep the complete question and answer. Drop progress first, then
+	// remove the oldest execution evidence until the request fits.
+	item.member.TrimProgress = true
+	if size := spoolTurnBytes(trimSpoolEvidence(*item)); size <= maxBytes {
+		return size
+	}
+	for keep := len(item.turn.Turn.Execution); keep > 0; {
+		keep--
+		item.member.KeepExecution = &keep
+		turn := trimSpoolEvidence(*item)
+		if size := spoolTurnBytes(turn); size <= maxBytes && ValidateTurn(turn, 0) == nil {
+			return size
+		}
+	}
+	return 0
+}
+
+func trimSpoolEvidence(planned spoolBatchTurn) Turn {
+	turn := planned.turn.Turn
+	if planned.member.TrimProgress {
+		turn.Progress = nil
+	}
+	if planned.member.KeepExecution != nil {
+		keep := max(0, *planned.member.KeepExecution)
+		if removed := len(turn.Execution) - keep; removed > 0 {
+			turn.Execution = turn.Execution[removed:]
+			turn.ExecutionOmitted += removed
+		}
+	}
+	return turn
+}
+
+func (group spoolGroup) request(key string) CaptureRequest {
+	return CaptureRequest{
+		IdempotencyKey: key, Host: group.target.Host,
+		UserID: group.target.UserID, AgentID: group.target.AgentID, SessionID: group.sessionID,
+	}
+}
+
+func encodeSpoolRequest(trial []spoolBatchTurn, key string, maxBytes int) ([]byte, string) {
+	req := trial[0].turn.group().request(key)
+	req.Messages = make([]Turn, 0, len(trial))
+	for _, planned := range trial {
+		req.Messages = append(req.Messages, trimSpoolEvidence(planned))
+	}
+	if ValidateCaptureRequest(&req) != nil {
+		return nil, "invalid_request"
 	}
 	encoded, err := json.Marshal(req)
-	return err == nil && len(encoded) <= maxBytes
-}
-
-func buildSpoolCaptureRequest(trial []plannedSpoolTurn, key string) (*CaptureRequest, bool) {
-	if len(trial) == 0 {
-		return nil, false
+	if err != nil {
+		return nil, "encode_failed"
 	}
-	first := trial[0].item.turn
-	req := &CaptureRequest{
-		IdempotencyKey: key,
-		Host:           first.Target.Host,
-		UserID:         first.Target.UserID,
-		AgentID:        first.Target.AgentID,
-		SessionID:      first.Source.SessionID,
+	if len(encoded) > maxBytes {
+		return nil, "payload_too_large"
 	}
-	if req.AgentID == "" {
-		req.AgentID = first.Source.AgentID
-	}
-	if req.UserID == "" {
-		req.UserID = first.Source.UserID
-	}
-	for _, planned := range trial {
-		turn := planned.item.turn.Turn
-		if planned.member.TrimProgress {
-			turn.Progress = nil
-		}
-		if planned.member.KeepExecution != nil {
-			keep := *planned.member.KeepExecution
-			if keep < 0 {
-				keep = 0
-			}
-			if keep == 0 {
-				if len(turn.Execution) > 0 {
-					turn.ExecutionOmitted += len(turn.Execution)
-				}
-				turn.Execution = nil
-			} else if keep < len(turn.Execution) {
-				removed := len(turn.Execution) - keep
-				turn.Execution = append([]ExecutionItem(nil), turn.Execution[removed:]...)
-				turn.ExecutionOmitted += removed
-			}
-		}
-		req.Messages = append(req.Messages, turn)
-	}
-	return req, ValidateCaptureRequest(req) == nil
+	return encoded, ""
 }
 
 type spoolDeliveryOutcome struct {
-	confirmed    bool
-	deduplicated bool
-	rejected     bool
-	reason       string
+	confirmed bool
+	rejected  bool
+	reason    string
 }
 
-func attemptSpoolManifest(ctx context.Context, store *SpoolStore, cfg *FileConfig, manifest *SpoolManifest, res *SpoolScanResult, consumer *SpoolConsumer) {
-	if manifest == nil || manifest.State != SpoolStatePending {
-		return
-	}
-	if reason := consumer.validateSpoolTarget(cfg, manifest); reason != "" {
-		markSpoolRejected(store, manifest, reason, consumer.now())
+func (c *SpoolConsumer) attemptManifest(ctx context.Context, store *SpoolStore, cfg *FileConfig, manifest *SpoolManifest, res *SpoolScanResult) {
+	if reason := c.validateSpoolTarget(cfg, manifest); reason != "" {
+		markSpoolRejected(store, manifest, reason)
 		res.Rejected++
 		return
 	}
 	trial, loadReason := loadManifestRequest(store, manifest)
 	if loadReason != "" {
-		markSpoolRejected(store, manifest, loadReason, consumer.now())
+		markSpoolRejected(store, manifest, loadReason)
 		res.Rejected++
 		return
 	}
-	if strings.TrimSpace(consumer.opts.Endpoint) == "" {
+	if strings.TrimSpace(c.opts.Endpoint) == "" {
 		res.Retry++
 		return
 	}
-	req, ok := buildSpoolCaptureRequest(trial, manifest.IdempotencyKey)
-	if !ok {
-		markSpoolRejected(store, manifest, "invalid_request", consumer.now())
+	// Retries use the frozen trim decisions and ignore current batching settings.
+	encoded, reason := encodeSpoolRequest(trial, manifest.IdempotencyKey, MaxCaptureRequest)
+	if reason != "" {
+		markSpoolRejected(store, manifest, reason)
 		res.Rejected++
 		return
 	}
-	encoded, err := json.Marshal(req)
-	if err != nil {
-		markSpoolRejected(store, manifest, "encode_failed", consumer.now())
-		res.Rejected++
-		return
-	}
-	// Local batching limits apply when freezing a batch. Retries must keep
-	// the original body and still respect the server's hard limit.
-	if len(encoded) > MaxCaptureRequest {
-		markSpoolRejected(store, manifest, "payload_too_large", consumer.now())
-		res.Rejected++
-		return
-	}
-	endpoint := consumer.opts.Endpoint + "/api/v1/memories/" + url.PathEscape(manifest.Target.MemoryID) + "/raw"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
-	if err != nil {
-		markSpoolRejected(store, manifest, "invalid_endpoint", consumer.now())
-		res.Rejected++
-		return
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json")
-	httpReq.Header.Set(MemoryIDHeader, manifest.Target.MemoryID)
-	client := consumer.opts.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
-	}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		res.Retry++
-		manifest.LastReason = "transport_error"
-		manifest.UpdatedAt = consumer.now()
-		_ = store.SaveManifest(manifest)
-		return
-	}
-	defer resp.Body.Close()
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if readErr != nil {
-		res.Retry++
-		manifest.LastReason = "response_read_error"
-		manifest.UpdatedAt = consumer.now()
-		_ = store.SaveManifest(manifest)
-		return
-	}
-	outcome := classifySpoolDelivery(resp.StatusCode, body)
-	if outcome.confirmed {
+	outcome := c.deliver(ctx, manifest.Target.MemoryID, encoded)
+	switch {
+	case outcome.confirmed:
 		manifest.State = SpoolStateConfirmed
 		manifest.RawID = outcome.reason
 		manifest.LastReason = ""
-		manifest.UpdatedAt = consumer.now()
 		if err := store.SaveManifest(manifest); err != nil {
 			res.Retry++
 			return
 		}
 		res.Confirmed++
-		if outcome.deduplicated {
-			res.Deduplicated++
-		}
-		if cleanupSpoolManifest(store, manifest) {
-			res.ConfirmedCleanups++
-		}
-		return
-	}
-	if outcome.rejected {
-		markSpoolRejected(store, manifest, outcome.reason, consumer.now())
+		_ = store.RemoveBatch(manifest)
+	case outcome.rejected:
+		markSpoolRejected(store, manifest, outcome.reason)
 		res.Rejected++
-		return
+	default:
+		res.Retry++
+		manifest.LastReason = outcome.reason
+		_ = store.SaveManifest(manifest)
 	}
-	res.Retry++
-	manifest.LastReason = outcome.reason
-	if manifest.LastReason == "" {
-		manifest.LastReason = "outcome_unknown"
+}
+
+func (c *SpoolConsumer) deliver(ctx context.Context, memoryID string, encoded []byte) spoolDeliveryOutcome {
+	endpoint := c.opts.Endpoint + "/api/v1/memories/" + url.PathEscape(memoryID) + "/raw"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
+	if err != nil {
+		return spoolDeliveryOutcome{rejected: true, reason: "invalid_endpoint"}
 	}
-	manifest.UpdatedAt = consumer.now()
-	_ = store.SaveManifest(manifest)
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+	httpReq.Header.Set(MemoryIDHeader, memoryID)
+	client := c.opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return spoolDeliveryOutcome{reason: "transport_error"}
+	}
+	defer resp.Body.Close()
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if readErr != nil {
+		return spoolDeliveryOutcome{reason: "response_read_error"}
+	}
+	return classifySpoolDelivery(resp.StatusCode, body)
 }
 
 func (c *SpoolConsumer) validateSpoolTarget(cfg *FileConfig, manifest *SpoolManifest) string {
 	target := manifest.Target
-	if cfg == nil {
-		return "config_unavailable"
-	}
 	host := target.Host
 	if canonical, err := NormalizeHost(host); err != nil || canonical != host {
 		return "invalid_target"
@@ -629,32 +526,25 @@ func (c *SpoolConsumer) validateSpoolTarget(cfg *FileConfig, manifest *SpoolMani
 	if target.MemoryID == "" {
 		return "target_missing"
 	}
-	if target.Identity != "" {
-		if strings.TrimSpace(cfg.Identity) == "" || cfg.Identity != target.Identity {
-			return "identity_changed"
-		}
+	if target.Identity != "" && cfg.Identity != target.Identity {
+		return "identity_changed"
 	}
-	if c.opts.OwnerUserID != "" {
-		if cfg.Identity != "" && cfg.Identity != c.opts.OwnerUserID {
-			return "identity_mismatch"
-		}
-		if target.UserID != "" && target.UserID != c.opts.OwnerUserID {
-			return "identity_mismatch"
-		}
+	if owner := c.opts.OwnerUserID; owner != "" &&
+		((cfg.Identity != "" && cfg.Identity != owner) || (target.UserID != "" && target.UserID != owner)) {
+		return "identity_mismatch"
 	}
 	if target.InstanceID != "" && target.InstanceID != c.opts.InstanceID {
 		return "instance_mismatch"
 	}
-	if target.ServerURL != "" {
-		if c.opts.Endpoint == "" || strings.TrimRight(strings.TrimSpace(target.ServerURL), "/") != c.opts.Endpoint {
-			return "remote_target"
-		}
+	if target.ServerURL != "" && (c.opts.Endpoint == "" ||
+		strings.TrimRight(strings.TrimSpace(target.ServerURL), "/") != c.opts.Endpoint) {
+		return "remote_target"
 	}
 	return ""
 }
 
-func loadManifestRequest(store *SpoolStore, manifest *SpoolManifest) ([]plannedSpoolTurn, string) {
-	trial := make([]plannedSpoolTurn, 0, len(manifest.Members))
+func loadManifestRequest(store *SpoolStore, manifest *SpoolManifest) ([]spoolBatchTurn, string) {
+	trial := make([]spoolBatchTurn, 0, len(manifest.Members))
 	for _, member := range manifest.Members {
 		turn, err := store.ReadTurnFile(member.File)
 		if err != nil {
@@ -663,32 +553,18 @@ func loadManifestRequest(store *SpoolStore, manifest *SpoolManifest) ([]plannedS
 			}
 			return nil, "member_corrupt"
 		}
-		if turn.TurnID != member.TurnID || turn.Target.GroupKey() != manifest.Target.GroupKey() ||
-			turn.Source != manifest.Source {
+		if turn.TurnID != member.TurnID || turn.group() != manifest.group() {
 			return nil, "member_mismatch"
 		}
-		trial = append(trial, plannedSpoolTurn{item: spoolTurnItem{file: member.File, turn: turn}, member: member})
+		trial = append(trial, spoolBatchTurn{turn: turn, member: member})
 	}
 	return trial, ""
 }
 
-func markSpoolRejected(store *SpoolStore, manifest *SpoolManifest, reason string, now time.Time) {
+func markSpoolRejected(store *SpoolStore, manifest *SpoolManifest, reason string) {
 	manifest.State = SpoolStateRejected
 	manifest.LastReason = RedactDiagnostic(truncateRunes(reason, 200))
-	manifest.UpdatedAt = now
 	_ = store.SaveManifest(manifest)
-}
-
-func cleanupSpoolManifest(store *SpoolStore, manifest *SpoolManifest) bool {
-	for _, member := range manifest.Members {
-		if err := store.RemoveTurnFile(member.File); err != nil {
-			return false
-		}
-	}
-	if err := store.RemoveManifest(manifest.BatchID); err != nil {
-		return false
-	}
-	return true
 }
 
 func classifySpoolDelivery(status int, body []byte) spoolDeliveryOutcome {
@@ -711,7 +587,7 @@ func classifySpoolDelivery(status int, body []byte) spoolDeliveryOutcome {
 		if err := json.Unmarshal(envelope.Data, &receipt); err != nil || strings.TrimSpace(receipt.ID) == "" || receipt.Status != "saved" {
 			return spoolDeliveryOutcome{reason: "incomplete_receipt"}
 		}
-		return spoolDeliveryOutcome{confirmed: true, deduplicated: receipt.Deduplicated, reason: receipt.ID}
+		return spoolDeliveryOutcome{confirmed: true, reason: receipt.ID}
 	}
 	var detail struct {
 		Error Error `json:"error"`

@@ -79,7 +79,7 @@ else
   echo "stage-sidecar: CLI $(du -h "$cli_dest" | cut -f1) -> ${cli_dest#"$here"/}"
 fi
 
-# Stage the native DSH plugin source so `memory setup --agent-host dsh` can
+# Stage the native DSH plugin source so `install-hook dsh <memory_id>` can
 # resolve it from the bundled CLI's resource tree.
 plugin_src="$here/../plugins/dsh-ragflow-memory"
 plugin_dest="$here/src-tauri/plugins/dsh-ragflow-memory"

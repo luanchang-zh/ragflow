@@ -127,9 +127,9 @@ export function parentSessionID(session) {
 
 export function runHook(config, event, env = process.env) {
   if (!config || !config.cliPath) return ''
-  const args = ['memory', 'hook', '--host', 'dsh']
-  if (config.configPath) args.push('--config', config.configPath)
+  const args = ['capture-memory', 'dsh']
   const childEnv = { ...env }
+  if (config.configPath) childEnv.RAGFLOW_AGENT_MEMORY_CONFIG = config.configPath
   if (config.queueDir) childEnv.RAGFLOW_AGENT_MEMORY_STATE_DIR = config.queueDir
   const result = spawnSync(config.cliPath, args, {
     input: JSON.stringify(event),
@@ -591,9 +591,9 @@ export function digestSessionEvent(state, session, event) {
       return outgoing
     }
     case 'compaction/start':
-      return buildEvent('dsh', sessionId, 'PreCompact', { turn_id: normalizeTurnId(data.turn) || undefined, trigger: 'auto' })
+      return buildEvent('dsh', sessionId, 'PreCompact', { turn_id: normalizeTurnId(data.turn) || undefined })
     case 'compaction/end':
-      return buildEvent('dsh', sessionId, 'PostCompact', { turn_id: normalizeTurnId(data.turn) || undefined, trigger: 'auto' })
+      return buildEvent('dsh', sessionId, 'PostCompact', { turn_id: normalizeTurnId(data.turn) || undefined })
     case 'session/disposed':
       return buildEvent('dsh', sessionId, 'SessionEnd', {})
     default:

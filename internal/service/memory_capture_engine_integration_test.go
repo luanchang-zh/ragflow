@@ -270,7 +270,7 @@ func runMemoryEngineFixture(t *testing.T, ctx context.Context, dsn, engineName s
 	if agentErr != nil {
 		t.Fatalf("SaveMemoryCapture raw: %+v", agentErr)
 	}
-	rawID, _ := parseMemoryRecordID(rawReceipt.ID)
+	rawID, _ := memorypkg.ParseRecordID(rawReceipt.ID)
 	rawDocID := memoryRawSourceID(rawMemoryID, rawID)
 	row, err := docEngine.GetChunk(ctx, indexName, rawDocID, []string{rawMemoryID})
 	if err != nil {
@@ -382,7 +382,7 @@ func runMemoryEngineFixture(t *testing.T, ctx context.Context, dsn, engineName s
 	if agentErr != nil {
 		t.Fatalf("SaveMemoryCapture withdraw: %+v", agentErr)
 	}
-	factsRawID, _ := parseMemoryRecordID(withdrawReceipt.ID)
+	factsRawID, _ := memorypkg.ParseRecordID(withdrawReceipt.ID)
 	var withdrawTask entity.MemoryTask
 	if err := db.Where("memory_id = ? AND source_id = ? AND kind = ?", factsMemoryID, factsRawID, entity.MemoryTaskKindExtract).Take(&withdrawTask).Error; err != nil {
 		t.Fatalf("withdraw task missing: %v", err)

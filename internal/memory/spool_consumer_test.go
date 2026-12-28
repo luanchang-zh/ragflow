@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -47,7 +48,7 @@ func newSpoolTestServer(t *testing.T) *spoolTestServer {
 	t.Helper()
 	s := &spoolTestServer{}
 	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := readAllLimit(r, MaxCaptureRequest+1)
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, MaxCaptureRequest+1))
 		var req CaptureRequest
 		_ = json.Unmarshal(raw, &req)
 		s.mu.Lock()
@@ -68,21 +69,6 @@ func newSpoolTestServer(t *testing.T) *spoolTestServer {
 	}))
 	t.Cleanup(s.server.Close)
 	return s
-}
-
-func readAllLimit(r *http.Request, limit int64) ([]byte, error) {
-	buf := make([]byte, 0, 1024)
-	tmp := make([]byte, 4096)
-	for int64(len(buf)) < limit {
-		n, err := r.Body.Read(tmp)
-		if n > 0 {
-			buf = append(buf, tmp[:n]...)
-		}
-		if err != nil {
-			break
-		}
-	}
-	return buf, nil
 }
 
 func (s *spoolTestServer) snapshot() []spoolTestCapture {
@@ -169,12 +155,11 @@ func (e *spoolConsumerTestEnv) publish(turn SpoolTurn) {
 func testSpoolTurn(id, memoryID, host, session, text string, completed time.Time) SpoolTurn {
 	at := completed.Format(time.RFC3339Nano)
 	return SpoolTurn{
-		Version: SpoolVersion, TurnID: id,
+		TurnID: id,
 		Target: SpoolTarget{
 			MemoryID: memoryID, Host: host, AgentID: host, UserID: "user-1", Identity: "user-1", InstanceID: "inst-1",
 		},
-		Source:         SpoolSource{Host: host, SessionID: session, AgentID: host, UserID: "user-1"},
-		ConversationAt: at, CompletedAt: completed,
+		SessionID: session, CompletedAt: completed,
 		Turn: Turn{
 			UserInput: text, AgentResponse: "answer " + text, ConversationAt: at, TurnStatus: TurnStatusCompleted,
 		},
@@ -298,70 +283,80 @@ func TestSpoolConsumerCharThresholdAndMax100(t *testing.T) {
 	}
 }
 
-func TestSpoolConsumerFrozenBatchRetryLateTurnAndFailureIsolation(t *testing.T) {
-	server := newSpoolTestServer(t)
-	env := newSpoolConsumerTestEnv(t, server)
-	base := env.now
-	for i := 1; i <= 5; i++ {
-		env.publish(testSpoolTurn(fmt.Sprintf("f-%d", i), "mem-1", HostCodex, "s-freeze", fmt.Sprintf("frozen %d", i), base.Add(time.Duration(i)*time.Second)))
-	}
-	server.respond = func(n int, req CaptureRequest) (int, any) {
-		if n == 1 {
-			return http.StatusInternalServerError, map[string]any{"code": 500, "message": "temporary"}
-		}
-		return http.StatusOK, map[string]any{"code": 0, "message": "success", "data": CaptureReceipt{ID: "900", Type: RecordTypeRaw, Origin: OriginHook, Status: "saved"}}
-	}
-	env.now = base.Add(10 * time.Second)
-	first := env.scan()
-	if first.Retry != 1 || first.Confirmed != 0 {
-		t.Fatalf("first scan = %+v", first)
-	}
-	manifests, _ := env.store.ListManifestFiles()
-	if len(manifests) != 1 {
-		t.Fatalf("pending manifests = %v", manifests)
-	}
-	manifest, err := env.store.ReadManifest(manifests[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	frozenKey := manifest.IdempotencyKey
-	frozenMembers := append([]SpoolManifestMember(nil), manifest.Members...)
-	if len(frozenMembers) != 5 {
-		t.Fatalf("frozen members = %d", len(frozenMembers))
-	}
-	// Late sixth turn must not join the frozen manifest.
-	env.publish(testSpoolTurn("f-6", "mem-1", HostCodex, "s-freeze", "late sixth", base.Add(11*time.Second)))
-	if err := env.store.WriteSessionEnded(HostCodex, "s-freeze", base.Add(12*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	// A lower limit applies to the new turn without invalidating the frozen batch.
-	env.updateConfig(func(cfg *FileConfig) { cfg.MaxRequestBytes = 600 })
-	env.now = base.Add(13 * time.Second)
-	res := env.scan()
-	if res.Confirmed != 2 || res.Retry != 0 || len(server.snapshot()) != 3 {
-		t.Fatalf("retry scan result=%+v total captures=%d", res, len(server.snapshot()))
-	}
-	captures := server.snapshot()
-	if captures[0].Body.IdempotencyKey != captures[1].Body.IdempotencyKey || captures[1].Body.IdempotencyKey != frozenKey {
-		t.Fatalf("retry changed idempotency key: %q %q %q", captures[0].Body.IdempotencyKey, captures[1].Body.IdempotencyKey, frozenKey)
-	}
-	if string(captures[0].RawBody) != string(captures[1].RawBody) {
-		t.Fatal("retry rebuilt a different request body")
-	}
-	for i := 0; i < 5; i++ {
-		if captures[1].Body.Messages[i].UserInput != fmt.Sprintf("frozen %d", i+1) {
-			t.Fatalf("retried member %d = %q", i, captures[1].Body.Messages[i].UserInput)
-		}
-	}
-	if len(captures[1].Body.Messages) != 5 {
-		t.Fatalf("late turn joined old batch: %d messages", len(captures[1].Body.Messages))
-	}
-	if len(captures[2].Body.Messages) != 1 || captures[2].Body.Messages[0].UserInput != "late sixth" ||
-		captures[2].Body.IdempotencyKey == frozenKey {
-		t.Fatalf("late turn batch = %+v", captures[2].Body)
-	}
-	if names, _ := env.store.ListTurnFiles(); len(names) != 0 {
-		t.Fatalf("turns remained after confirmation: %v", names)
+func TestSpoolConsumerFrozenBatchRetryAndLateTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		payload any
+	}{
+		{"transient HTTP error", http.StatusServiceUnavailable, nil},
+		{"lost receipt", http.StatusOK, map[string]any{"code": 0, "data": map[string]any{"id": ""}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newSpoolTestServer(t)
+			env := newSpoolConsumerTestEnv(t, server)
+			base := env.now
+			for i := 1; i <= 5; i++ {
+				env.publish(testSpoolTurn(fmt.Sprintf("f-%d", i), "mem-1", HostCodex, "s-freeze", fmt.Sprintf("frozen %d", i), base.Add(time.Duration(i)*time.Second)))
+			}
+			server.respond = func(n int, req CaptureRequest) (int, any) {
+				if n == 1 {
+					return tc.status, tc.payload
+				}
+				return http.StatusOK, map[string]any{"code": 0, "message": "success", "data": CaptureReceipt{ID: "900", Type: RecordTypeRaw, Origin: OriginHook, Status: "saved"}}
+			}
+			env.now = base.Add(10 * time.Second)
+			first := env.scan()
+			if first.Retry != 1 || first.Confirmed != 0 {
+				t.Fatalf("first scan = %+v", first)
+			}
+			manifests, _ := env.store.ListManifestFiles()
+			if len(manifests) != 1 {
+				t.Fatalf("pending manifests = %v", manifests)
+			}
+			manifest, err := env.store.ReadManifest(manifests[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			frozenKey := manifest.IdempotencyKey
+			if manifest.State != SpoolStatePending || len(manifest.Members) != 5 {
+				t.Fatalf("frozen manifest = %+v", manifest)
+			}
+			// Late sixth turn must not join the frozen manifest.
+			env.publish(testSpoolTurn("f-6", "mem-1", HostCodex, "s-freeze", "late sixth", base.Add(11*time.Second)))
+			if err := env.store.WriteSessionEnded(HostCodex, "s-freeze", base.Add(12*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			// A lower limit applies to the new turn without invalidating the frozen batch.
+			env.updateConfig(func(cfg *FileConfig) { cfg.MaxRequestBytes = 600 })
+			env.now = base.Add(13 * time.Second)
+			res := env.scan()
+			if res.Confirmed != 2 || res.Retry != 0 || len(server.snapshot()) != 3 {
+				t.Fatalf("retry scan result=%+v total captures=%d", res, len(server.snapshot()))
+			}
+			captures := server.snapshot()
+			if captures[0].Body.IdempotencyKey != captures[1].Body.IdempotencyKey || captures[1].Body.IdempotencyKey != frozenKey {
+				t.Fatalf("retry changed idempotency key: %q %q %q", captures[0].Body.IdempotencyKey, captures[1].Body.IdempotencyKey, frozenKey)
+			}
+			if string(captures[0].RawBody) != string(captures[1].RawBody) {
+				t.Fatal("retry rebuilt a different request body")
+			}
+			if len(captures[1].Body.Messages) != 5 {
+				t.Fatalf("late turn joined old batch: %d messages", len(captures[1].Body.Messages))
+			}
+			for i := 0; i < 5; i++ {
+				if captures[1].Body.Messages[i].UserInput != fmt.Sprintf("frozen %d", i+1) {
+					t.Fatalf("retried member %d = %q", i, captures[1].Body.Messages[i].UserInput)
+				}
+			}
+			if len(captures[2].Body.Messages) != 1 || captures[2].Body.Messages[0].UserInput != "late sixth" ||
+				captures[2].Body.IdempotencyKey == frozenKey {
+				t.Fatalf("late turn batch = %+v", captures[2].Body)
+			}
+			if names, _ := env.store.ListTurnFiles(); len(names) != 0 {
+				t.Fatalf("turns remained after confirmation: %v", names)
+			}
+		})
 	}
 }
 
@@ -406,32 +401,6 @@ func TestSpoolConsumerFailureDoesNotBlockLaterBatch(t *testing.T) {
 	}
 }
 
-func TestSpoolConsumerReceiptLossRetriesSameRequest(t *testing.T) {
-	server := newSpoolTestServer(t)
-	env := newSpoolConsumerTestEnv(t, server)
-	env.updateConfig(func(cfg *FileConfig) { cfg.FlushTurns = 1 })
-	base := env.now
-	env.publish(testSpoolTurn("loss-1", "mem-1", HostCodex, "s-loss", "lost receipt", base))
-	server.respond = func(n int, req CaptureRequest) (int, any) {
-		if n == 1 {
-			return http.StatusOK, map[string]any{"code": 0, "message": "success", "data": map[string]any{"id": ""}}
-		}
-		return http.StatusOK, map[string]any{"code": 0, "message": "success", "data": CaptureReceipt{ID: "555", Type: RecordTypeRaw, Origin: OriginHook, Status: "saved"}}
-	}
-	if res := env.scan(); res.Retry != 1 || res.Confirmed != 0 {
-		t.Fatalf("incomplete receipt scan = %+v", res)
-	}
-	// A fresh consumer simulates a Desktop restart between attempts.
-	env.now = base.Add(10 * time.Second)
-	if res := env.scan(); res.Confirmed != 1 || res.Retry != 0 {
-		t.Fatalf("retry scan = %+v", res)
-	}
-	captures := server.snapshot()
-	if len(captures) != 2 || captures[0].Body.IdempotencyKey != captures[1].Body.IdempotencyKey || string(captures[0].RawBody) != string(captures[1].RawBody) {
-		t.Fatalf("receipt loss retry changed request: %#v", captures)
-	}
-}
-
 func TestSpoolConsumerPartialCleanupMissingMemberAndCorruption(t *testing.T) {
 	server := newSpoolTestServer(t)
 	env := newSpoolConsumerTestEnv(t, server)
@@ -442,24 +411,24 @@ func TestSpoolConsumerPartialCleanupMissingMemberAndCorruption(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		turn := testSpoolTurn(fmt.Sprintf("clean-%d", i), "mem-1", HostCodex, "s-clean", "clean", base)
 		env.publish(turn)
-		members = append(members, SpoolManifestMember{File: SpoolTurnFileName(turn.Source.Host, turn.Source.SessionID, turn.TurnID), TurnID: turn.TurnID})
+		members = append(members, SpoolManifestMember{File: SpoolTurnFileName(turn.Target.Host, turn.SessionID, turn.TurnID), TurnID: turn.TurnID})
 	}
 	// Simulate one member already deleted before the cleanup crashed.
 	if err := os.Remove(filepath.Join(env.store.turnsDir(), members[0].File)); err != nil {
 		t.Fatal(err)
 	}
 	confirmed := &SpoolManifest{
-		Version: SpoolVersion, BatchID: "b-confirmed", IdempotencyKey: "batch:confirmed",
-		Target: testSpoolTurn("x", "mem-1", HostCodex, "s-clean", "x", base).Target,
-		Source: testSpoolTurn("x", "mem-1", HostCodex, "s-clean", "x", base).Source,
-		State:  SpoolStateConfirmed, Members: members, CreatedAt: base, UpdatedAt: base, RawID: "777",
+		BatchID: "b-confirmed", IdempotencyKey: "batch:confirmed",
+		Target:    testSpoolTurn("x", "mem-1", HostCodex, "s-clean", "x", base).Target,
+		SessionID: "s-clean",
+		State:     SpoolStateConfirmed, Members: members, CreatedAt: base, OldestCompletedAt: base, RawID: "777",
 	}
 	if err := env.store.SaveManifest(confirmed); err != nil {
 		t.Fatal(err)
 	}
-	res := env.scan()
-	if len(server.snapshot()) != 0 || res.ConfirmedCleanups != 1 {
-		t.Fatalf("confirmed cleanup scan = %+v captures=%d", res, len(server.snapshot()))
+	env.scan()
+	if len(server.snapshot()) != 0 {
+		t.Fatal("confirmed batch was sent during cleanup")
 	}
 	if turns, _ := env.store.ListTurnFiles(); len(turns) != 0 {
 		t.Fatalf("confirmed partial cleanup left turns: %v", turns)
@@ -474,13 +443,13 @@ func TestSpoolConsumerPartialCleanupMissingMemberAndCorruption(t *testing.T) {
 	env.publish(turnA)
 	env.publish(turnB)
 	pending := &SpoolManifest{
-		Version: SpoolVersion, BatchID: "b-missing", IdempotencyKey: "batch:missing",
-		Target: turnA.Target, Source: turnA.Source, State: SpoolStatePending,
+		BatchID: "b-missing", IdempotencyKey: "batch:missing",
+		Target: turnA.Target, SessionID: turnA.SessionID, State: SpoolStatePending,
 		Members: []SpoolManifestMember{
-			{File: SpoolTurnFileName(turnA.Source.Host, turnA.Source.SessionID, turnA.TurnID), TurnID: turnA.TurnID},
-			{File: SpoolTurnFileName(turnB.Source.Host, turnB.Source.SessionID, turnB.TurnID), TurnID: turnB.TurnID},
+			{File: SpoolTurnFileName(turnA.Target.Host, turnA.SessionID, turnA.TurnID), TurnID: turnA.TurnID},
+			{File: SpoolTurnFileName(turnB.Target.Host, turnB.SessionID, turnB.TurnID), TurnID: turnB.TurnID},
 		},
-		CreatedAt: base, UpdatedAt: base,
+		CreatedAt: base, OldestCompletedAt: base,
 	}
 	if err := env.store.SaveManifest(pending); err != nil {
 		t.Fatal(err)
@@ -489,7 +458,7 @@ func TestSpoolConsumerPartialCleanupMissingMemberAndCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	env.now = base.Add(time.Second)
-	res = env.scan()
+	res := env.scan()
 	if res.Rejected != 1 || len(server.snapshot()) != 0 {
 		t.Fatalf("missing member scan = %+v captures=%d", res, len(server.snapshot()))
 	}
@@ -521,6 +490,47 @@ func TestSpoolConsumerPartialCleanupMissingMemberAndCorruption(t *testing.T) {
 	res = env.scan()
 	if res.InvalidTurns != 1 {
 		t.Fatalf("corrupt turn scan = %+v", res)
+	}
+}
+
+func TestSpoolConsumerBatchExpiresFromOldestCompletion(t *testing.T) {
+	server := newSpoolTestServer(t)
+	env := newSpoolConsumerTestEnv(t, server)
+	dayZero := env.now
+	env.publish(testSpoolTurn("oldest", "mem-1", HostCodex, "s-expiry", "first", dayZero))
+	env.now = dayZero.Add(6 * 24 * time.Hour)
+	env.publish(testSpoolTurn("latest", "mem-1", HostCodex, "s-expiry", "second", env.now))
+	if err := env.store.WriteSessionEnded(HostCodex, "s-expiry", env.now); err != nil {
+		t.Fatal(err)
+	}
+	server.respond = func(_ int, _ CaptureRequest) (int, any) {
+		return http.StatusServiceUnavailable, nil
+	}
+	env.scan()
+	captures := server.snapshot()
+	if len(captures) != 1 || len(captures[0].Body.Messages) != 2 {
+		t.Fatalf("expected the full batch to be attempted on day six, got %+v", captures)
+	}
+	names, err := env.store.ListManifestFiles()
+	if err != nil || len(names) != 1 {
+		t.Fatalf("expected one frozen manifest, got %v, %v", names, err)
+	}
+	manifest, err := env.store.ReadManifest(names[0])
+	if err != nil || manifest.State != SpoolStatePending || !manifest.CreatedAt.Equal(env.now) ||
+		!manifest.OldestCompletedAt.Equal(dayZero) || manifest.LastReason != "http_503" {
+		t.Fatalf("day-six manifest = %+v, %v", manifest, err)
+	}
+
+	env.now = dayZero.Add(8 * 24 * time.Hour)
+	env.scan()
+	if got := len(server.snapshot()); got != 1 {
+		t.Fatalf("expired batch or its newer member was sent again: %d requests", got)
+	}
+	if names, err := env.store.ListManifestFiles(); err != nil || len(names) != 0 {
+		t.Fatalf("expired manifests: %v, %v", names, err)
+	}
+	if names, err := env.store.ListTurnFiles(); err != nil || len(names) != 0 {
+		t.Fatalf("expired batch members: %v, %v", names, err)
 	}
 }
 
@@ -571,7 +581,8 @@ func TestSpoolConsumerExpiryCapacityAndEvidenceTrim(t *testing.T) {
 	if len(server.snapshot()[1].RawBody) > 4096 {
 		t.Fatalf("trimmed request bytes = %d > 4096", len(server.snapshot()[1].RawBody))
 	}
-	if len(trimmed.Progress) != 0 && len(trimmed.Execution) >= len(big.Turn.Execution) {
+	if len(trimmed.Progress) != 0 || len(trimmed.Execution) >= len(big.Turn.Execution) ||
+		len(trimmed.Execution)+trimmed.ExecutionOmitted != len(big.Turn.Execution) {
 		t.Fatalf("trim did not remove progress/execution evidence: %+v", trimmed)
 	}
 	// A turn whose Q&A alone exceeds the limit is skipped without truncation.
@@ -675,16 +686,16 @@ func TestSpoolStoreSnapshotExpiryAndPublishCapacity(t *testing.T) {
 	store := OpenSpoolStore(dir)
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.Local)
 	snap := SpoolSnapshot{
-		Version: SpoolVersion, TurnID: "t1",
-		Target: SpoolTarget{MemoryID: "mem-1", Host: HostCodex, AgentID: "codex", UserID: "user-1", Identity: "user-1"},
-		Host:   HostCodex, SessionID: "s-1", ConversationAt: now.Format(time.RFC3339Nano),
-		Prompt: "redacted prompt", CreatedAt: now, ExpiresAt: now.Add(SpoolSnapshotMaxAge),
+		TurnID:    "t1",
+		Target:    SpoolTarget{MemoryID: "mem-1", Host: HostCodex, AgentID: "codex", UserID: "user-1", Identity: "user-1"},
+		SessionID: "s-1", ConversationAt: now.Format(time.RFC3339Nano),
+		Prompt: "redacted prompt", CreatedAt: now,
 	}
 	if created, err := store.SaveSnapshot(snap); err != nil || !created {
 		t.Fatalf("SaveSnapshot = %v, %v", created, err)
 	}
-	if removed, err := store.PruneSnapshots(now.Add(SpoolSnapshotMaxAge + time.Second)); err != nil || removed != 1 {
-		t.Fatalf("PruneSnapshots = %d, %v", removed, err)
+	if err := store.PruneSnapshots(now.Add(SpoolSnapshotMaxAge + time.Second)); err != nil {
+		t.Fatal(err)
 	}
 	if snaps, _ := store.ListSnapshots(HostCodex, "s-1"); len(snaps) != 0 {
 		t.Fatalf("expired snapshot remained: %+v", snaps)

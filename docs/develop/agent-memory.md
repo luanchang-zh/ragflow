@@ -52,11 +52,11 @@ identity.
 | `disabled` | off | off, pending delivery is rejected |
 
 No directory binding exists. A missing target never falls back to another
-memory. The model cannot choose the memory: tool/CLI arguments expose no
-`memory_id`, target host or server URL. CLI read commands use the current
-shared selection directly: `default_host` wins when set; without it, multiple
-readable hosts are accepted only when they point at the same memory, while
-different memories fail closed instead of guessing.
+memory. MCP recall tools expose no `memory_id`, target host or server URL; the
+target comes from the trusted session. CLI reads use the filesystem path
+`memories/<memory_id>` and the CLI's normal API server authentication, not
+Hook bindings, local discovery credentials or the spool. The server enforces
+memory access permissions; unauthorized or missing targets fail explicitly.
 
 ### Dynamic local instance discovery
 
@@ -79,9 +79,11 @@ A running desktop API process writes a 0600 discovery record:
 ```
 
 Desktop publishes discovery data at startup and removes its own entry on
-graceful shutdown. Read commands discover the current port. The spool consumer
-uses the running Desktop API listener and checks the captured instance ID
-before sending. Local batches stay bound to the same instance across restarts.
+graceful shutdown. `install-hook` uses the running local instance to verify
+identity and target permissions, and the Desktop spool consumer uses the
+running Desktop API listener and checks the captured instance ID before
+sending. Local batches stay bound to the same instance across restarts. CLI
+filesystem reads do not read this discovery file.
 
 The desktop control credential protects management/configuration routes; Agent
 MCP session credentials never authorize those routes. Loopback alone and the
@@ -295,43 +297,53 @@ credentials) are rejected. Tool failures use `isError=true` and
 `memory_write_page`, `memory_patch_page` are not mounted (no Knowledge page
 backend yet).
 
-### CLI (three read commands)
+### CLI (filesystem reads)
 
 ```bash
-ragflow-cli memory search-facts [query] \
-  [--limit N] [--preview-chars N] [--filter-host HOST] \
-  [--agent-id ID] [--session-id ID] [--user-id ID] \
-  [--output json|plain]
-ragflow-cli memory search-messages [query] ...same flags...
-ragflow-cli memory read-record <id> [--output json|plain]
+ragflow-cli ls [memories]
+ragflow-cli ls memories/<memory_id>
+ragflow-cli ls memories/<memory_id>/facts [-n N]
+ragflow-cli ls memories/<memory_id>/sessions
+ragflow-cli ls memories/<memory_id>/sessions/messages [-n N]
+ragflow-cli search <query> memories/<memory_id> [-n N]
+ragflow-cli search <query> memories/<memory_id>/facts [-n N]
+ragflow-cli search <query> memories/<memory_id>/sessions/messages [-n N]
+ragflow-cli cat memories/<memory_id>/facts/<record_id>
+ragflow-cli cat memories/<memory_id>/sessions/messages/<record_id>
 ```
 
-The desktop build uses `ragflow-desktop-cli`. Read commands accept no
-`--config`, `--scope`, `--memory-id` or `--host`, ignore shell config/host
-environment overrides, and resolve the current shared trusted selection from
-`default_host` (or the unique memory shared by multiple readable hosts) without
-consulting the Hook spool, so a target switch takes effect immediately. When
-readable hosts point at different memories and no `default_host` is selected,
-recall fails closed. They discover the running local desktop instance and
-require the discovered stable `instance_id` to equal the config's
-`local_instance_id`. Disabled/read-only checks apply before recall.
-`--filter-host` only filters the source `host` of search results; it never
-selects the target memory. When no matching local instance is running and no
-legacy explicit remote config exists, read commands fail with
-`DESKTOP_UNAVAILABLE` (exit 1). `search-facts` selects Facts and Observations.
-`search-messages` selects Raw messages.
+The desktop build uses `ragflow-desktop-cli`. These commands use the same CLI
+API server selection and authentication as other filesystem paths and accept
+`-o/--output json|plain|table`; they reject legacy Memory-only flags such as
+`--filter-host`, `--agent-id`, `--session-id`, `--user-id` and
+`--preview-chars`. `ls memories` lists access-checked spaces visible to the
+credential. Each space exposes `facts` and `sessions/messages`; listing or
+searching a space checks `/memories/{id}/config` first, and unauthorized spaces
+fail without leaking content. Space search omits `types` so the server default
+applies; `facts` selects `memory_facts` and `observation`; `sessions/messages`
+selects `raw`. Searching the intermediate `sessions` directory is rejected;
+use `sessions/messages`. Cross-memory search (`search ... memories`)
+is rejected; omitting the path keeps the existing datasets search default.
+Search results use the existing filesystem output formats and include a content
+preview, record path and score (`-o json` returns them as an array);
+`cat` returns complete content and rejects directories, nonexistent records,
+and mismatched record ID, memory ID or message type. Record paths preserve
+large integer IDs. Errors from the server are reported directly; there is no
+fallback to another memory, local Desktop credentials or the Hook spool.
 
 ## Local turn spool and Desktop delivery
 
+The spool format is stored in the private state directory under `spool/v2/`.
+
 ```bash
-ragflow-cli memory hook --host codex|dsh|workbuddy [--config PATH] < event.json
-ragflow-cli memory status
-ragflow-cli memory queue list
-ragflow-cli memory queue retry BATCH_ID
-ragflow-cli memory queue discard BATCH_ID --yes
+ragflow-cli install-hook codex|dsh|workbuddy <memory_id>
+ragflow-cli uninstall-hook codex|dsh|workbuddy
+ragflow-cli capture-memory codex|dsh|workbuddy [--config PATH] < event.json  # internal host protocol
 ```
 
-The CLI captures locally even when Desktop is closed. A prompt snapshot
+`capture-memory` is an internal hook entry point and writes only to the local
+spool; it is not listed as a public command. The CLI captures locally even
+when Desktop is closed. A prompt snapshot
 pins the destination and expires after 24 hours. A valid completion or
 interruption publishes one sanitized turn file. A completion without a turn
 ID must match a single open snapshot. Ambiguous or incomplete turns are
@@ -353,20 +365,26 @@ Raw API. Retries use that same request even after batching settings change.
 - `pending` batches retry on transient errors or a lost receipt.
 - `confirmed` batches only need local cleanup.
 - `rejected` batches require intervention. Check identity, instance, mode and
-  permissions before using `queue retry`. Discard removes local files.
-- Unbatched turns and pending or rejected batches expire after seven days.
-
-Desktop alone delivers batches. The CLI accepts `memory flush` and reports
-Desktop ownership without sending requests or scheduling a background job.
+  permissions before retrying the batch from Desktop. Discarding removes local files.
+- Turns expire seven days after completion. Pending and rejected batches
+  expire seven days after their oldest member completed.
 
 ## Host integrations and packaging
 
-`ragflow-cli memory setup` defaults to discovering the local desktop instance and
-verifying identity/target through its local API with the desktop control
-credential; no `--server` or API key is required. It writes the trusted config
-(including `local_instance_id`) and installs host hooks or the plugin unless
-`--no-hooks` is set. Setup never installs a scheduler or copies credentials
-into host configuration files.
+`ragflow-cli install-hook <host> <memory_id>` installs only the named host's
+Hook or DSH plugin. It prefers a running local Desktop instance and verifies
+identity/target through its local API with the desktop control credential;
+otherwise it uses `RAGFLOW_HOST` / `RAGFLOW_API_KEY` (or the trusted config's
+server URL / API key) with normal API verification. The target must be
+readable/writable for capture (write, manage, or owner permission). Verification
+fails closed before any host Hook, plugin or config binding is written. The
+command writes the trusted config (including `local_instance_id` when local)
+and keeps credentials out of host configuration files. `uninstall-hook <host>`
+removes only that host's managed Hook or staged DSH plugin, preserves
+third-party hooks and other host registrations, and does not require a memory
+ID. Existing installations must reinstall their Hooks because registration now
+uses the hidden `capture-memory` entry point; the previous Memory subcommands
+and their options are removed.
 
 - **Codex**: native command hooks merged into `$CODEX_HOME/hooks.json` for
   SessionStart, UserPromptSubmit, Stop, Interrupt, SessionEnd, PreCompact and
@@ -403,9 +421,10 @@ WorkBuddy.
 - Unit tests: `internal/memory` (protocol/redaction/adapters),
   `internal/desktopmemory` (local MCP protocol, three tools, unbound/ReadOnly/
   Disabled, session isolation, concurrent round snapshots, enabled-tool filter),
-  `internal/mcp` (standalone three tools/auto target), `internal/cli` (three
-  fixed-scope commands, local discovery setup/read/flush/restart/offline,
-  queue), `internal/handler`, `internal/service`, engine packages.
+  `internal/mcp` (standalone three tools/auto target), `internal/cli` and
+  `internal/cli/filesystem` (Memory filesystem ls/search/cat paths and types,
+  cat validation, Hook install/uninstall, local capture/spool/queue),
+  `internal/handler`, `internal/service`, engine packages.
 - Desktop build: `bash build.sh --desktop`.
 - DSH plugin sample test: `node plugins/dsh-ragflow-memory/test.mjs`.
 - `TestMemoryCaptureAcrossEngines` is an integration-tier test covering the

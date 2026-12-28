@@ -18,7 +18,6 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
@@ -182,13 +181,16 @@ func (s *MemoryService) searchRawMemoryRecords(ctx context.Context, memory *enti
 			continue
 		}
 		idNum, hasIDNum := memoryRecordNumericID(chunk)
-		idStr := memoryRecordIDString(chunk, idNum)
+		idStr := strings.TrimSpace(memoryStringParam(chunk["id"]))
+		if hasIDNum {
+			idStr = strconv.FormatInt(idNum, 10)
+		}
 		if idStr == "" {
 			continue
 		}
-		validTime, hasValid := parseMemoryRecordTime(chunk["valid_at"])
+		validTime, hasValid := memorypkg.ParseRecordTime(chunk["valid_at"])
 		if !hasValid {
-			validTime, hasValid = parseMemoryRecordTime(chunk["mentioned_at"])
+			validTime, hasValid = memorypkg.ParseRecordTime(chunk["mentioned_at"])
 		}
 		score, hasScore := memoryRecordScore(chunk)
 		candidates = append(candidates, candidate{row: chunk, idNum: idNum, hasIDNum: hasIDNum, idStr: idStr, validAt: validTime, hasValid: hasValid, score: score, hasScore: hasScore})
@@ -214,17 +216,10 @@ func (s *MemoryService) searchRawMemoryRecords(ctx context.Context, memory *enti
 			continue
 		}
 		seen[cand.idStr] = struct{}{}
-		content := memoryStringParam(cand.row["content"])
-		preview, truncated := memorypkg.PreviewContent(content, query, req.PreviewChars)
-		validAt, _ := formatMemoryRecordTimestamp(cand.row["valid_at"])
-		if validAt == "" {
-			validAt, _ = formatMemoryRecordTimestamp(cand.row["mentioned_at"])
-		}
-		items = append(items, memorypkg.SearchItem{
-			ID: cand.idStr, Type: memorypkg.RecordTypeRaw,
-			Origin: memoryRecordOrigin(cand.row), Content: preview, ValidAt: validAt,
-			InvalidAt: formatMemoryNullableRecordTimestamp(cand.row["invalid_at"]), Truncated: truncated,
-		})
+		record := memoryRecordFields(cand.row, cand.idStr)
+		record.Type = memorypkg.RecordTypeRaw
+		record.Origin = memorypkg.RecordOrigin(cand.row)
+		items = append(items, record.Preview(query, req.PreviewChars))
 		if len(items) >= req.Limit {
 			break
 		}
@@ -283,8 +278,7 @@ func (s *MemoryService) searchFactMemoryRecords(ctx context.Context, memory *ent
 	items := make([]memorypkg.SearchItem, 0, len(filtered))
 	seen := make(map[string]struct{}, len(filtered))
 	for _, row := range filtered {
-		idNum, _ := memoryRecordNumericID(row)
-		idStr := memoryRecordIDString(row, idNum)
+		idStr := memoryRecordIDString(row, 0)
 		if idStr == "" {
 			continue
 		}
@@ -293,27 +287,18 @@ func (s *MemoryService) searchFactMemoryRecords(ctx context.Context, memory *ent
 		}
 		seen[idStr] = struct{}{}
 		kind := strings.ToLower(strings.TrimSpace(memoryStringParam(row["message_type"])))
-		content := memoryStringParam(row["content"])
-		preview, truncated := memorypkg.PreviewContent(content, query, req.PreviewChars)
-		validAt, _ := formatMemoryRecordTimestamp(row["valid_at"])
-		if validAt == "" {
-			validAt, _ = formatMemoryRecordTimestamp(row["mentioned_at"])
-		}
-		item := memorypkg.SearchItem{
-			ID: idStr, Content: preview, ValidAt: validAt,
-			InvalidAt: formatMemoryNullableRecordTimestamp(row["invalid_at"]), Truncated: truncated,
-		}
+		record := memoryRecordFields(row, idStr)
 		if kind == memoryObservationType {
-			item.Type = memorypkg.RecordTypeObservation
-			item.Sources = obsSources[idStr]
-			if item.Sources == nil {
-				item.Sources = []memorypkg.ObservationSource{}
+			record.Type = memorypkg.RecordTypeObservation
+			record.Sources = obsSources[idStr]
+			if record.Sources == nil {
+				record.Sources = []memorypkg.ObservationSource{}
 			}
 		} else {
-			item.Type = memorypkg.RecordTypeFact
-			item.SourceIDs = memoryFactSourceIDs(row)
+			record.Type = memorypkg.RecordTypeFact
+			record.SourceIDs = memoryFactSourceIDs(row)
 		}
-		items = append(items, item)
+		items = append(items, record.Preview(query, req.PreviewChars))
 	}
 	return &memorypkg.SearchResponse{Results: items}, nil
 }
@@ -329,7 +314,7 @@ func (s *MemoryService) GetMemoryRecord(ctx context.Context, memoryID, rawMessag
 	if accessErr != nil {
 		return nil, accessErr
 	}
-	messageID, ok := parseMemoryRecordID(rawMessageID)
+	messageID, ok := memorypkg.ParseRecordID(rawMessageID)
 	if !ok {
 		return nil, memorypkg.NotFound()
 	}
@@ -355,30 +340,28 @@ func (s *MemoryService) GetMemoryRecord(ctx context.Context, memoryID, rawMessag
 		return nil, memorypkg.NotFound()
 	}
 	kind := strings.ToLower(strings.TrimSpace(memoryStringParam(row["message_type"])))
-	idStr := memoryRecordIDString(row, messageID)
-	content := memoryStringParam(row["content"])
-	validAt, _ := formatMemoryRecordTimestamp(row["valid_at"])
-	if validAt == "" {
-		validAt, _ = formatMemoryRecordTimestamp(row["mentioned_at"])
-	}
-	invalidAt := formatMemoryNullableRecordTimestamp(row["invalid_at"])
+	record := memoryRecordFields(row, memoryRecordIDString(row, messageID))
 	switch kind {
 	case "raw":
-		return &memorypkg.Record{ID: idStr, Type: memorypkg.RecordTypeRaw, Origin: memoryRecordOrigin(row), Content: content, ValidAt: validAt, InvalidAt: invalidAt}, nil
+		record.Type = memorypkg.RecordTypeRaw
+		record.Origin = memorypkg.RecordOrigin(row)
 	case "memory_facts":
 		if !memoryHasFactsEnabled(memory) {
 			return nil, memorypkg.PipelineDisabled()
 		}
-		return &memorypkg.Record{ID: idStr, Type: memorypkg.RecordTypeFact, Content: content, ValidAt: validAt, InvalidAt: invalidAt, SourceIDs: memoryFactSourceIDs(row)}, nil
+		record.Type = memorypkg.RecordTypeFact
+		record.SourceIDs = memoryFactSourceIDs(row)
 	case memoryObservationType:
 		if !memoryHasFactsEnabled(memory) {
 			return nil, memorypkg.PipelineDisabled()
 		}
 		sources := s.resolveMemoryObservationSources(ctx, memory, []map[string]interface{}{row})
-		return &memorypkg.Record{ID: idStr, Type: memorypkg.RecordTypeObservation, Content: content, ValidAt: validAt, InvalidAt: invalidAt, Sources: sources[idStr]}, nil
+		record.Type = memorypkg.RecordTypeObservation
+		record.Sources = sources[record.ID]
 	default:
 		return nil, memorypkg.NotFound()
 	}
+	return &record, nil
 }
 
 func (s *MemoryService) resolveMemoryObservationSources(ctx context.Context, memory *entity.Memory, rows []map[string]interface{}) map[string][]memorypkg.ObservationSource {
@@ -389,7 +372,10 @@ func (s *MemoryService) resolveMemoryObservationSources(ctx context.Context, mem
 			continue
 		}
 		idNum, _ := memoryRecordNumericID(row)
-		idStr := memoryRecordIDString(row, idNum)
+		idStr := strings.TrimSpace(memoryStringParam(row["id"]))
+		if idNum > 0 {
+			idStr = strconv.FormatInt(idNum, 10)
+		}
 		if idStr == "" {
 			continue
 		}
@@ -416,7 +402,7 @@ func (s *MemoryService) resolveMemoryObservationSources(ctx context.Context, mem
 			if rawIDs := memoryFactSourceIDs(factRow); len(rawIDs) > 0 {
 				source.RawID = rawIDs[0]
 			}
-			source.InvalidAt = formatMemoryNullableRecordTimestamp(factRow["invalid_at"])
+			source.InvalidAt = memorypkg.NullableRecordTimestamp(factRow["invalid_at"])
 			sources = append(sources, source)
 		}
 		out[idStr] = sources
@@ -468,15 +454,13 @@ func memoryFactSourceIDs(row map[string]interface{}) []string {
 			return out
 		}
 	}
-	if sources, ok := row["sources"].([]any); ok {
-		var out []string
+	if ids := memorypkg.RawSourceIDs(row["sources"]); len(ids) > 0 {
+		out := make([]string, 0, len(ids))
 		seen := map[string]bool{}
-		for _, item := range sources {
-			if m, ok := item.(map[string]any); ok {
-				if rawID := memoryStringParam(m["raw_message_id"]); rawID != "" && !seen[rawID] {
-					seen[rawID] = true
-					out = append(out, rawID)
-				}
+		for _, id := range ids {
+			if id != "" && !seen[id] {
+				seen[id] = true
+				out = append(out, id)
 			}
 		}
 		if len(out) > 0 {
@@ -553,61 +537,14 @@ func buildMemoryRawMatchTextExpr(tokens []string, originalQuery string, topN int
 	}
 }
 
-func memoryRecordOrigin(row map[string]interface{}) string {
-	if row == nil {
-		return memorypkg.OriginUnknown
-	}
-	for _, key := range []string{"origin", "origin_kwd"} {
-		if value, ok := row[key]; ok {
-			origin := strings.ToLower(strings.TrimSpace(memoryStringParam(value)))
-			switch origin {
-			case memorypkg.OriginHook:
-				return origin
-			case "agent":
-				return origin
-			}
-		}
-	}
-	return memorypkg.OriginUnknown
-}
-
-func parseMemoryRecordID(raw string) (int64, bool) {
-	id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-	if err != nil || id <= 0 {
-		return 0, false
-	}
-	return id, true
-}
-
 func memoryRecordNumericID(row map[string]interface{}) (int64, bool) {
 	for _, key := range []string{"message_id", "id"} {
-		value, ok := row[key]
-		if !ok || value == nil {
-			continue
+		value := row[key]
+		if id, ok := memorypkg.NumericRecordID(value); ok {
+			return id, true
 		}
-		switch typed := value.(type) {
-		case int64:
-			if typed > 0 {
-				return typed, true
-			}
-		case int:
-			if typed > 0 {
-				return int64(typed), true
-			}
-		case float64:
-			if typed > 0 {
-				return int64(typed), true
-			}
-		case string:
-			if id, err := strconv.ParseInt(strings.TrimSpace(typed), 10, 64); err == nil && id > 0 {
-				return id, true
-			}
-		default:
-			if s := strings.TrimSpace(memoryStringParam(value)); s != "" {
-				if id, err := strconv.ParseInt(s, 10, 64); err == nil && id > 0 {
-					return id, true
-				}
-			}
+		if id, ok := memorypkg.ParseRecordID(memoryStringParam(value)); ok {
+			return id, true
 		}
 	}
 	return 0, false
@@ -615,12 +552,23 @@ func memoryRecordNumericID(row map[string]interface{}) (int64, bool) {
 
 func memoryRecordIDString(row map[string]interface{}, fallback int64) string {
 	if idNum, ok := memoryRecordNumericID(row); ok {
-		return strconv.FormatInt(idNum, 10)
+		fallback = idNum
 	}
 	if fallback > 0 {
 		return strconv.FormatInt(fallback, 10)
 	}
 	return strings.TrimSpace(memoryStringParam(row["id"]))
+}
+
+func memoryRecordFields(row map[string]any, id string) memorypkg.Record {
+	validAt := memorypkg.RecordTimestamp(row["valid_at"])
+	if validAt == "" {
+		validAt = memorypkg.RecordTimestamp(row["mentioned_at"])
+	}
+	return memorypkg.Record{
+		ID: id, Content: memoryStringParam(row["content"]), ValidAt: validAt,
+		InvalidAt: memorypkg.NullableRecordTimestamp(row["invalid_at"]),
+	}
 }
 
 func memoryRecordScore(row map[string]interface{}) (float64, bool) {
@@ -637,50 +585,6 @@ func memoryRecordScore(row map[string]interface{}) (float64, bool) {
 		}
 	}
 	return 0, false
-}
-
-func parseMemoryRecordTime(value interface{}) (time.Time, bool) {
-	switch typed := value.(type) {
-	case time.Time:
-		return typed, true
-	case string:
-		trimmed := strings.TrimSpace(typed)
-		if trimmed == "" {
-			return time.Time{}, false
-		}
-		if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", trimmed, time.Local); err == nil {
-			return parsed, true
-		}
-		if parsed, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
-			return parsed, true
-		}
-		if parsed, err := time.ParseInLocation("2006-01-02", trimmed, time.Local); err == nil {
-			return parsed, true
-		}
-	case json.Number:
-		if n, err := typed.Int64(); err == nil {
-			return time.Unix(n, 0), true
-		}
-	}
-	return time.Time{}, false
-}
-
-func formatMemoryRecordTimestamp(value interface{}) (string, bool) {
-	t, ok := parseMemoryRecordTime(value)
-	if !ok {
-		if s := strings.TrimSpace(memoryStringParam(value)); s != "" {
-			return s, true
-		}
-		return "", false
-	}
-	return t.Format("2006-01-02 15:04:05"), true
-}
-
-func formatMemoryNullableRecordTimestamp(value interface{}) *string {
-	if s, ok := formatMemoryRecordTimestamp(value); ok && strings.TrimSpace(s) != "" {
-		return &s
-	}
-	return nil
 }
 
 func compareMemoryRecordTimeDesc(aTime time.Time, aHas bool, aID int64, aHasID bool, aStr string,
@@ -702,13 +606,13 @@ func compareMemoryRecordTimeDesc(aTime time.Time, aHas bool, aID int64, aHasID b
 
 func sortMemoryRecordRowsByTimeAndIDDesc(rows []map[string]interface{}) {
 	sort.SliceStable(rows, func(i, j int) bool {
-		ai, aiOK := parseMemoryRecordTime(rows[i]["valid_at"])
+		ai, aiOK := memorypkg.ParseRecordTime(rows[i]["valid_at"])
 		if !aiOK {
-			ai, aiOK = parseMemoryRecordTime(rows[i]["mentioned_at"])
+			ai, aiOK = memorypkg.ParseRecordTime(rows[i]["mentioned_at"])
 		}
-		bi, biOK := parseMemoryRecordTime(rows[j]["valid_at"])
+		bi, biOK := memorypkg.ParseRecordTime(rows[j]["valid_at"])
 		if !biOK {
-			bi, biOK = parseMemoryRecordTime(rows[j]["mentioned_at"])
+			bi, biOK = memorypkg.ParseRecordTime(rows[j]["mentioned_at"])
 		}
 		aID, aHasID := memoryRecordNumericID(rows[i])
 		bID, bHasID := memoryRecordNumericID(rows[j])
@@ -723,8 +627,8 @@ func breakMemoryRecordScoreTies(rows []map[string]interface{}) {
 		if aOK && bOK && ai != bi {
 			return ai > bi
 		}
-		aiTime, aHas := parseMemoryRecordTime(rows[i]["valid_at"])
-		biTime, bHas := parseMemoryRecordTime(rows[j]["valid_at"])
+		aiTime, aHas := memorypkg.ParseRecordTime(rows[i]["valid_at"])
+		biTime, bHas := memorypkg.ParseRecordTime(rows[j]["valid_at"])
 		aID, aHasID := memoryRecordNumericID(rows[i])
 		bID, bHasID := memoryRecordNumericID(rows[j])
 		return compareMemoryRecordTimeDesc(aiTime, aHas, aID, aHasID, "", biTime, bHas, bID, bHasID, "")

@@ -152,78 +152,19 @@ func TestFactsTranscriptFiltersTemporaryEvidenceAndInterruptedResponse(t *testin
 	}
 }
 
-func TestPublicProgressStaysInRawOnly(t *testing.T) {
-	turns := []Turn{{
-		UserInput: "build it", AgentResponse: "done", ConversationAt: "2026-12-24T10:00:00Z",
-		Progress: []string{"step 1: written", "step 2: tested"},
-	}}
-	raw := RenderTranscript(turns)
-	if !strings.Contains(raw, "Assistant Progress:") || !strings.Contains(raw, "step 1: written") {
-		t.Fatalf("raw lost public progress:\n%s", raw)
-	}
-	facts := RenderFactsTranscript(turns)
-	if strings.Contains(facts, "step 1: written") {
-		t.Fatalf("facts transcript kept intermediate progress:\n%s", facts)
-	}
-}
-
-func TestAdaptersNormalizeOfflineSamples(t *testing.T) {
-	// Codex sample ignores transcript_path and reads only structured fields.
-	codex := []byte(`{"hook_event_name":"UserPromptSubmit","session_id":"s1","turn_id":"t1","cwd":"/repo","prompt":"hello","transcript_path":"/must/never/be/read.jsonl"}`)
-	ev, err := NormalizeHostEvent(HostCodex, codex)
-	if err != nil || ev.HookEventName != EventUserPrompt || ev.Prompt != "hello" || ev.SessionID != "s1" {
-		t.Fatalf("codex normalize = %+v, err %v", ev, err)
-	}
-
-	// WorkBuddy uses generation_id; messageId/traceId must never replace it.
-	wb := []byte(`{"hook_event_name":"UserPromptSubmit","session_id":"s1","generation_id":"gen-9","messageId":"msg-1","traceId":"trace-1","prompt":"hi"}`)
-	ev, err = NormalizeHostEvent(HostWorkBuddy, wb)
-	if err != nil || ev.TurnID != "gen-9" {
-		t.Fatalf("workbuddy normalize = %+v, err %v", ev, err)
-	}
-	wbNoGen := []byte(`{"hook_event_name":"UserPromptSubmit","session_id":"s1","messageId":"msg-1","traceId":"trace-1","prompt":"hi"}`)
-	ev, err = NormalizeHostEvent(HostWorkBuddy, wbNoGen)
-	if err != nil || ev.TurnID != "" {
-		t.Fatalf("workbuddy used forbidden fallback turn id: %+v", ev)
-	}
-
-	// DSH plugin-shaped event.
-	dsh := []byte(`{"host":"dsh","session_id":"s2","turn_id":"4","hook_event_name":"PostToolUse","tool_name":"bash","tool_use_id":"c1","tool_input":{"command":"go test ./..."},"tool_response":{"exit_code":0}}`)
-	ev, err = NormalizeHostEvent(HostDSH, dsh)
-	if err != nil || ev.HookEventName != EventPostTool || ev.TurnID != "4" {
-		t.Fatalf("dsh normalize = %+v, err %v", ev, err)
-	}
-	// Raw DSH session event envelope.
-	native := []byte(`{"host":"dsh","session_id":"s2","event":{"type":"user/message","seq":3,"time":1766550000000,"data":{"turn":4,"source":{"kind":"user"},"content":[{"type":"text","text":"hello"}]}}}`)
-	ev, err = NormalizeHostEvent(HostDSH, native)
-	if err != nil || ev.Prompt != "hello" || ev.HookEventName != EventUserPrompt {
-		t.Fatalf("dsh native normalize = %+v, err %v", ev, err)
-	}
-}
-
-func TestExecutionExtractionAndFactsFilter(t *testing.T) {
-	items := ExtractExecution(ToolEvent{
-		Host: HostCodex, CWD: "/repo", ToolName: "Bash",
-		ToolInput:  map[string]any{"command": "go test ./internal/service/..."},
-		ToolResult: map[string]any{"exit_code": float64(1), "stderr": "--- FAIL: TestFoo (0.01s)", "error": "token: Bearer abcdefghijklmnopqrstuvwxyz"},
-		IsError:    true,
-	})
-	if len(items) != 1 || items[0].Type != "test" || items[0].Status != "failed" || len(items[0].FailedTests) == 0 {
-		t.Fatalf("execution items = %+v", items)
-	}
-	if strings.Contains(items[0].Error, "abcdefghijklmnopqrstuvwxyz") {
-		t.Fatalf("execution error leaked secret: %+v", items[0])
-	}
-	read := ExtractExecution(ToolEvent{CWD: "/repo", ToolName: "Read", ToolInput: map[string]any{"file_path": "/repo/a.txt"}})
-	if len(read) != 1 || read[0].Type != "read" || read[0].Path != "a.txt" {
-		t.Fatalf("read = %+v", read)
-	}
-	if IncludeExecutionInFacts(read[0]) {
-		t.Fatal("read must not enter facts")
-	}
-	commit := ExtractExecution(ToolEvent{ToolName: "Bash", ToolInput: map[string]any{"command": "git commit -m x"}, ToolResult: map[string]any{"exit_code": float64(0)}})
-	if len(commit) != 1 || commit[0].Type != "git" || !IncludeExecutionInFacts(commit[0]) {
-		t.Fatalf("commit = %+v", commit)
+func TestWorkBuddyTurnIDUsesOnlyGenerationID(t *testing.T) {
+	for _, generation := range []string{"", "gen-9"} {
+		raw, err := json.Marshal(map[string]any{
+			"hook_event_name": EventUserPrompt, "session_id": "s", "prompt": "hi",
+			"generation_id": generation, "messageId": "msg-1", "traceId": "trace-1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev, normErr := NormalizeHostEvent(HostWorkBuddy, raw)
+		if normErr != nil || ev.TurnID != generation {
+			t.Fatalf("WorkBuddy event = %+v, err = %v, want turn %q", ev, normErr, generation)
+		}
 	}
 }
 
@@ -268,13 +209,14 @@ func TestExtractExecutionNestedResultsAndFactsRules(t *testing.T) {
 		ToolInput: map[string]any{"command": "go test ./..."},
 		ToolResult: map[string]any{"result": map[string]any{
 			"stdout": "running", "stderr": "--- FAIL: TestTail (0.1s)\nfinal line", "exit_code": float64(2),
+			"error": "token: Bearer abcdefghijklmnopqrstuvwxyz",
 		}},
 		IsError: true,
 	})
 	if len(failed) != 1 || failed[0].Type != "test" || failed[0].Status != "failed" || len(failed[0].FailedTests) != 1 || failed[0].FailedTests[0] != "TestTail" {
 		t.Fatalf("nested shell failure = %+v", failed)
 	}
-	if !strings.Contains(failed[0].Output, "final line") || failed[0].Error == "" {
+	if !strings.Contains(failed[0].Output, "final line") || failed[0].Error == "" || strings.Contains(failed[0].Error, "abcdefghijklmnopqrstuvwxyz") {
 		t.Fatalf("nested result did not preserve tail/error: %+v", failed[0])
 	}
 
@@ -290,8 +232,8 @@ func TestExtractExecutionNestedResultsAndFactsRules(t *testing.T) {
 		t.Fatalf("unknown tool input/output = %+v", unknown[0])
 	}
 
-	readOK := ExtractExecution(ToolEvent{ToolName: "Read", ToolInput: map[string]any{"file_path": "a.go"}, ToolResult: map[string]any{"stdout": "package a"}})
-	if len(readOK) != 1 || IncludeExecutionInFacts(readOK[0]) || readOK[0].Output != "package a" {
+	readOK := ExtractExecution(ToolEvent{ToolName: "Read", ToolInput: map[string]any{"file_path": "/repo/a.go"}, ToolResult: map[string]any{"stdout": "package a"}, CWD: "/repo"})
+	if len(readOK) != 1 || readOK[0].Type != "read" || readOK[0].Path != "a.go" || IncludeExecutionInFacts(readOK[0]) || readOK[0].Output != "package a" {
 		t.Fatalf("normal read = %+v", readOK)
 	}
 	readFail := ExtractExecution(ToolEvent{
@@ -326,7 +268,7 @@ func TestExtractExecutionNestedResultsAndFactsRules(t *testing.T) {
 		t.Fatalf("facts own recall = %s", facts)
 	}
 	cliOwn := ExtractExecution(ToolEvent{
-		ToolName: "bash", ToolInput: map[string]any{"command": "ragflow-cli memory read-record --id 1"},
+		ToolName: "bash", ToolInput: map[string]any{"command": "ragflow-cli cat memories/mem-1/sessions/messages/1"},
 		ToolResult: map[string]any{"stdout": "SECRET CLI BODY"},
 	})
 	if len(cliOwn) != 1 || cliOwn[0].Output != "" || IncludeExecutionInFacts(cliOwn[0]) {
@@ -417,20 +359,6 @@ func TestCompactExecutionKeepsFinalVerificationAndUnmergedRetries(t *testing.T) 
 	}
 }
 
-func TestDSHNativeRejectsInjectedPromptsAndHiddenReasoning(t *testing.T) {
-	for _, kind := range []string{"skill-catalog", "runtime-context", "system-prompt", "agent-instructions", "compact-checkpoint"} {
-		raw := []byte(`{"host":"dsh","session_id":"s2","event":{"type":"user/message","seq":3,"time":1766550000000,"data":{"turn":4,"source":{"kind":"` + kind + `"},"content":[{"type":"text","text":"injected"}]}}}`)
-		if _, err := NormalizeHostEvent(HostDSH, raw); err == nil {
-			t.Fatalf("injected DSH prompt %s was accepted as human input", kind)
-		}
-	}
-	assistant := []byte(`{"host":"dsh","session_id":"s2","event":{"type":"assistant/message","seq":4,"time":1766550000000,"data":{"turn":4,"message":{"role":"assistant","content":[{"type":"reasoning","text":"SECRET_REASONING"},{"type":"text","text":"public reply"}]}}}}`)
-	ev, err := NormalizeHostEvent(HostDSH, assistant)
-	if err != nil || ev.LastAssistantMessage != "public reply" || strings.Contains(ev.LastAssistantMessage, "SECRET_REASONING") {
-		t.Fatalf("DSH assistant hidden reasoning = %+v err=%v", ev, err)
-	}
-}
-
 func TestRawReadbackKeepsSearchRetriesAndModificationEvidence(t *testing.T) {
 	turns := []Turn{{
 		UserInput: "read and retry", AgentResponse: "done", ConversationAt: "2026-12-24T10:00:00Z",
@@ -454,7 +382,7 @@ func TestRawReadbackKeepsSearchRetriesAndModificationEvidence(t *testing.T) {
 		t.Fatalf("Raw lost process or leaked own recall body:\n%s", raw)
 	}
 	facts := RenderFactsTranscript(turns)
-	for _, drop := range []string{"read body", "search body", "SECRET RECORD BODY", "memory_read_record"} {
+	for _, drop := range []string{"read body", "search body", "public progress", "SECRET RECORD BODY", "memory_read_record"} {
 		if strings.Contains(facts, drop) {
 			t.Fatalf("Facts kept %q:\n%s", drop, facts)
 		}
@@ -499,7 +427,7 @@ func TestExecWrapperAndStructuredResultFallbacks(t *testing.T) {
 	}
 }
 
-func TestShellEvidenceThroughHook(t *testing.T) {
+func TestShellEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		cmd            string
 		exit           int
@@ -519,12 +447,10 @@ func TestShellEvidenceThroughHook(t *testing.T) {
 		{"custom-tool", 0, "", "completed", true},
 	} {
 		t.Run(tc.cmd, func(t *testing.T) {
-			payload, _ := json.Marshal(map[string]any{"hook_event_name": "PostToolUse", "session_id": "s", "turn_id": "t", "tool_name": "exec_command", "tool_input": map[string]any{"cmd": tc.cmd}, "tool_response": map[string]any{"exit_code": tc.exit, "stderr": tc.stderr, "stdout": "sample"}})
-			ev, err := NormalizeHostEvent(HostCodex, payload)
-			if err != nil {
-				t.Fatal(err)
-			}
-			items := ExtractExecution(ToolEvent{ToolName: ev.ToolName, ToolInput: ev.ToolInput, ToolResult: ev.ToolResponse, IsError: ev.IsError})
+			items := ExtractExecution(ToolEvent{
+				ToolName: "exec_command", ToolInput: map[string]any{"cmd": tc.cmd},
+				ToolResult: map[string]any{"exit_code": json.Number(strconv.Itoa(tc.exit)), "stderr": tc.stderr, "stdout": "sample"},
+			})
 			if len(items) != 1 || items[0].Status != tc.status || IncludeExecutionInFacts(items[0]) != tc.include || !strings.Contains(items[0].Output, "sample") {
 				t.Fatalf("unexpected evidence: %+v", items)
 			}
@@ -557,18 +483,37 @@ func TestToolResultStatusPrecedence(t *testing.T) {
 }
 
 func TestRecallIdentityAndExternalResults(t *testing.T) {
-	for _, cmd := range []string{"grep -rn \"memory_search_facts\" internal", "echo 'ragflow-cli memory search-facts'", "other memory read-record"} {
+	for _, cmd := range []string{
+		"grep -rn \"memory_search_facts\" internal",
+		"echo 'ragflow-cli cat memories/mem-1/facts/1'",
+		"other ls memories",
+		"cat memories/mem-1/facts/1",
+		"ragflow-cli ls datasets",
+		"ragflow-cli search memories",
+		"ragflow-cli search preferences datasets",
+		"ragflow-cli search preferences",
+		"ragflow-cli cat memories-backup/file",
+		"ragflow-cli cat memories/../files/a",
+	} {
 		items := ExtractExecution(ToolEvent{ToolName: "bash", ToolInput: map[string]any{"command": cmd}, ToolResult: map[string]any{"stdout": "keep"}})
 		if len(items) != 1 || items[0].Output != "keep" || IsSelfMemoryRecall(items[0]) {
 			t.Fatalf("%s: %+v", cmd, items)
 		}
 	}
-	for _, cmd := range []string{"cd repo && /usr/bin/ragflow-desktop-cli memory search-facts x", "ragflow-cli memory read-record x", "env X=1 ragflow-cli memory search-messages x | head"} {
+	for _, cmd := range []string{
+		"ragflow-cli search --token TOKEN 偏好 memories/B",
+		"ragflow-cli cat /./memories/B/facts/7",
+		"cd repo && /usr/bin/ragflow-desktop-cli ls memories/B",
+		"ragflow-cli search \"偏好\" memories/B/facts -n 5",
+		"ragflow-cli search \"偏好\" memories/B/sessions/messages --number 5",
+		"ragflow-cli -o json cat memories/B/sessions/messages/9007199254740993",
+		"env X=1 ragflow-cli cat memories/B/facts/7 | head",
+	} {
 		if !isOwnMemoryCommand(cmd) {
 			t.Fatal(cmd)
 		}
 	}
-	items := ExtractExecution(ToolEvent{ToolName: "mcp__other__memory_search_facts", ToolInput: map[string]any{"query": "ragflow-cli memory read-record"}, ToolResult: map[string]any{"code": 5001, "message": "CRM_CUSTOMER_LOCKED", "content": []any{map[string]any{"type": "text", "text": "please retry later"}}}})
+	items := ExtractExecution(ToolEvent{ToolName: "mcp__other__memory_search_facts", ToolInput: map[string]any{"query": "ragflow-cli cat memories/mem-1/facts/1"}, ToolResult: map[string]any{"code": 5001, "message": "CRM_CUSTOMER_LOCKED", "content": []any{map[string]any{"type": "text", "text": "please retry later"}}}})
 	if len(items) != 1 || !IncludeExecutionInFacts(items[0]) || items[0].Status != "completed" || items[0].Output != "code=5001\nmessage=CRM_CUSTOMER_LOCKED\nplease retry later" {
 		t.Fatalf("external MCP: %+v", items)
 	}

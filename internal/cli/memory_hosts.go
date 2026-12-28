@@ -17,9 +17,11 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -27,9 +29,6 @@ import (
 
 	memorypkg "ragflow/internal/memory"
 )
-
-var codexManagedEvents = memorypkg.HostCapabilitiesFor(memorypkg.HostCodex).NativeEvents
-var workBuddyManagedEvents = memorypkg.HostCapabilitiesFor(memorypkg.HostWorkBuddy).NativeEvents
 
 func quoteAgentShellArg(arg string) string {
 	if arg == "" {
@@ -52,27 +51,43 @@ func quoteAgentShellArg(arg string) string {
 }
 
 func buildAgentHookCommand(cliPath, host, configPath string) string {
-	cmd := quoteAgentShellArg(cliPath) + " memory hook --host " + host
+	cmd := quoteAgentShellArg(cliPath) + " capture-memory " + host
 	if strings.TrimSpace(configPath) != "" {
 		cmd += " --config " + quoteAgentShellArg(configPath)
 	}
 	return cmd
 }
 
-func isManagedAgentHookCommand(cmd, host string) bool {
-	if !strings.Contains(cmd, "memory hook") {
+// Only remove registrations owned by this host and configuration. Older
+// installations used the same config argument with a different command.
+func isManagedAgentHookCommand(cmd, host, configPath string) bool {
+	prefix, ok := strings.CutSuffix(cmd, " --config "+quoteAgentShellArg(configPath))
+	if !ok {
 		return false
 	}
-	if host != "" && !strings.Contains(cmd, "--host "+host) && !strings.Contains(cmd, "--host="+host) {
+	exe, ok := strings.CutSuffix(prefix, " capture-memory "+host)
+	if !ok {
+		exe, ok = strings.CutSuffix(prefix, " memory hook --host "+host)
+	}
+	if !ok {
 		return false
 	}
-	return strings.Contains(cmd, "ragflow-cli") || strings.Contains(cmd, "ragflow-desktop-cli") || strings.Contains(cmd, "ragflow")
+	args := parseFilesystemArgs(exe)
+	if len(args) != 1 {
+		return false
+	}
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(args[0])), ".exe")
+	return base == "ragflow-cli" || base == "ragflow-desktop-cli"
 }
 
-func resolveCodexHooksPath(env MemoryCLIEnv, override string) (string, error) {
-	if strings.TrimSpace(override) != "" {
-		return filepath.Clean(override), nil
+func hookConfigPath(env MemoryCLIEnv, host string) (string, error) {
+	if host == memorypkg.HostCodex {
+		return resolveCodexHooksPath(env)
 	}
+	return resolveWorkBuddySettingsPath(env)
+}
+
+func resolveCodexHooksPath(env MemoryCLIEnv) (string, error) {
 	if codexHome, ok := env.lookupEnv("CODEX_HOME"); ok && strings.TrimSpace(codexHome) != "" {
 		return filepath.Join(filepath.Clean(codexHome), "hooks.json"), nil
 	}
@@ -83,10 +98,7 @@ func resolveCodexHooksPath(env MemoryCLIEnv, override string) (string, error) {
 	return filepath.Join(home, ".codex", "hooks.json"), nil
 }
 
-func resolveWorkBuddySettingsPath(env MemoryCLIEnv, override string) (string, error) {
-	if strings.TrimSpace(override) != "" {
-		return filepath.Clean(override), nil
-	}
+func resolveWorkBuddySettingsPath(env MemoryCLIEnv) (string, error) {
 	if wbHome, ok := env.lookupEnv("WORKBUDDY_HOME"); ok && strings.TrimSpace(wbHome) != "" {
 		return filepath.Join(filepath.Clean(wbHome), "settings.json"), nil
 	}
@@ -97,221 +109,128 @@ func resolveWorkBuddySettingsPath(env MemoryCLIEnv, override string) (string, er
 	return filepath.Join(home, ".workbuddy", "settings.json"), nil
 }
 
-type agentHooksInspect struct {
-	Path             string   `json:"path"`
-	Configured       bool     `json:"configured"`
-	ConfiguredEvents []string `json:"configured_events,omitempty"`
-	Error            string   `json:"error,omitempty"`
+// Each host file is replaced atomically. Undo completed writes if a later
+// plugin file or the trusted binding cannot be saved.
+type hookInstall struct {
+	undo []func() error
 }
 
-func agentAsSlice(v any) []any {
-	if list, ok := v.([]any); ok {
-		return list
+func (i *hookInstall) write(path string, data []byte) error {
+	before, err := os.ReadFile(path)
+	missing := os.IsNotExist(err)
+	if err != nil && !missing {
+		return err
 	}
+	if !missing && bytes.Equal(before, data) {
+		return nil
+	}
+	if err := memorypkg.WritePrivateFile(path, data); err != nil {
+		return err
+	}
+	i.undo = append(i.undo, func() error {
+		if missing {
+			return os.Remove(path)
+		}
+		return memorypkg.WritePrivateFile(path, before)
+	})
 	return nil
 }
 
-func agentFirstStringField(m map[string]any, key string) string {
-	if v, ok := m[key].(string); ok {
-		return v
+func (i *hookInstall) rollback() error {
+	var err error
+	for n := len(i.undo) - 1; n >= 0; n-- {
+		err = errors.Join(err, i.undo[n]())
 	}
-	return ""
+	return err
 }
 
-func removeManagedAgentHookGroups(groups []any, host string) []any {
-	out := make([]any, 0, len(groups))
-	for _, group := range groups {
-		obj, ok := group.(map[string]any)
-		if !ok {
-			out = append(out, group)
-			continue
-		}
-		if innerRaw, hasInner := obj["hooks"]; hasInner {
-			inner := agentAsSlice(innerRaw)
-			var kept []any
-			for _, h := range inner {
-				if hm, ok := h.(map[string]any); ok && isManagedAgentHookCommand(agentFirstStringField(hm, "command"), host) {
+func removeManagedHooks(groups []any, host, configPath string) ([]any, bool) {
+	kept := groups[:0]
+	changed := false
+	for _, item := range groups {
+		group, _ := item.(map[string]any)
+		if inner, ok := group["hooks"].([]any); ok {
+			if remaining, removed := removeManagedHooks(inner, host, configPath); removed {
+				changed = true
+				if len(remaining) == 0 {
 					continue
 				}
-				kept = append(kept, h)
+				group["hooks"] = remaining
 			}
-			if len(kept) == 0 {
-				continue
-			}
-			copied := make(map[string]any, len(obj))
-			for k, v := range obj {
-				copied[k] = v
-			}
-			copied["hooks"] = kept
-			out = append(out, copied)
+		} else if cmd, ok := group["command"].(string); ok && isManagedAgentHookCommand(cmd, host, configPath) {
+			changed = true
 			continue
 		}
-		if isManagedAgentHookCommand(agentFirstStringField(obj, "command"), host) {
-			continue
-		}
-		out = append(out, obj)
+		kept = append(kept, item)
 	}
-	return out
+	return kept, changed
 }
 
-func groupsContainManagedAgentHook(groups []any, host string) bool {
-	for _, group := range groups {
-		obj, ok := group.(map[string]any)
-		if !ok {
-			continue
-		}
-		if innerRaw, hasInner := obj["hooks"]; hasInner {
-			for _, h := range agentAsSlice(innerRaw) {
-				if hm, ok := h.(map[string]any); ok && isManagedAgentHookCommand(agentFirstStringField(hm, "command"), host) {
-					return true
-				}
-			}
-		} else if isManagedAgentHookCommand(agentFirstStringField(obj, "command"), host) {
-			return true
-		}
-	}
-	return false
-}
-
-func clearManagedAgentHooks(hooks map[string]any, host string) bool {
-	changed := false
-	for event, raw := range hooks {
-		groups := agentAsSlice(raw)
-		if !groupsContainManagedAgentHook(groups, host) {
-			continue
-		}
-		changed = true
-		cleaned := removeManagedAgentHookGroups(groups, host)
-		if len(cleaned) == 0 {
-			delete(hooks, event)
-		} else {
-			hooks[event] = cleaned
-		}
-	}
-	return changed
-}
-
-// installAgentHooks merges managed hooks into a Codex hooks.json or WorkBuddy
-// settings.json while preserving every unrelated field and hook entry.
-func installAgentHooks(path, host, cliPath, configPath string, events []string) (bool, error) {
-	if strings.TrimSpace(path) == "" {
-		return false, errors.New("host hook configuration path is empty")
-	}
-	if strings.TrimSpace(cliPath) == "" {
-		return false, errors.New("RAGFlow CLI binary path is required")
+// updateAgentHooks changes only this registration, preserving other host settings.
+func updateAgentHooks(path, host, configPath, cliPath string, install *hookInstall) error {
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	root := map[string]any{}
-	var original []byte
-	if data, err := os.ReadFile(path); err == nil {
-		original = data
-		if len(strings.TrimSpace(string(data))) > 0 {
-			if err := json.Unmarshal(data, &root); err != nil {
-				return false, fmt.Errorf("parse existing %s: %w", path, err)
+	if len(bytes.TrimSpace(data)) != 0 {
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.UseNumber()
+		if err := dec.Decode(&root); err != nil {
+			return fmt.Errorf("parse %s: %w", path, err)
+		}
+		if err := dec.Decode(new(any)); err != io.EOF {
+			return fmt.Errorf("unexpected content after hook configuration in %s", path)
+		}
+	}
+	hooks, ok := root["hooks"].(map[string]any)
+	if root == nil || (!ok && root["hooks"] != nil) {
+		return fmt.Errorf("invalid hook configuration in %s", path)
+	}
+	if hooks == nil {
+		hooks = map[string]any{}
+	}
+	changed := false
+	for event, raw := range hooks {
+		groups, _ := raw.([]any)
+		if kept, removed := removeManagedHooks(groups, host, configPath); removed {
+			changed = true
+			if len(kept) == 0 {
+				delete(hooks, event)
+			} else {
+				hooks[event] = kept
 			}
 		}
-	} else if !os.IsNotExist(err) {
-		return false, err
 	}
-	hooksMap, _ := root["hooks"].(map[string]any)
-	if hooksMap == nil {
-		hooksMap = map[string]any{}
-	}
-	clearManagedAgentHooks(hooksMap, host)
-	desired := buildAgentHookCommand(cliPath, host, configPath)
-	for _, event := range events {
-		existing := agentAsSlice(hooksMap[event])
-		group := map[string]any{
-			"hooks": []any{
-				map[string]any{"type": "command", "command": desired, "timeout": 5},
-			},
+	if install != nil {
+		desired := buildAgentHookCommand(cliPath, host, configPath)
+		for _, event := range memorypkg.HostCapabilitiesFor(host).NativeEvents {
+			existing, ok := hooks[event].([]any)
+			if !ok && hooks[event] != nil {
+				return fmt.Errorf("invalid %s hooks in %s", event, path)
+			}
+			group := map[string]any{"hooks": []any{map[string]any{"type": "command", "command": desired, "timeout": 5}}}
+			hooks[event] = append(existing, group)
 		}
-		hooksMap[event] = append(existing, group)
+	} else if !changed {
+		return nil
 	}
-	root["hooks"] = hooksMap
+	root["hooks"] = hooks
 	encoded, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
-		return false, err
+		return err
 	}
 	encoded = append(encoded, '\n')
-	if string(original) == string(encoded) {
-		return false, nil
+	if install != nil {
+		return install.write(path, encoded)
 	}
-	dir := filepath.Dir(path)
-	if err := ensurePrivateDir(dir); err != nil {
-		return false, err
-	}
-	if err := atomicWritePrivateFile(dir, path, encoded); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func uninstallAgentHooks(path, host string) (bool, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	if len(strings.TrimSpace(string(data))) == 0 {
-		return false, nil
-	}
-	var root map[string]any
-	if err := json.Unmarshal(data, &root); err != nil {
-		return false, fmt.Errorf("parse %s: %w", path, err)
-	}
-	hooksMap, ok := root["hooks"].(map[string]any)
-	if !ok || hooksMap == nil {
-		return false, nil
-	}
-	if !clearManagedAgentHooks(hooksMap, host) {
-		return false, nil
-	}
-	root["hooks"] = hooksMap
-	encoded, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return false, err
-	}
-	encoded = append(encoded, '\n')
-	dir := filepath.Dir(path)
-	if err := ensurePrivateDir(dir); err != nil {
-		return false, err
-	}
-	return true, atomicWritePrivateFile(dir, path, encoded)
-}
-
-func inspectAgentHooks(path, host string, events []string) agentHooksInspect {
-	res := agentHooksInspect{Path: path}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			res.Error = memorypkg.RedactDiagnostic(err.Error())
-		}
-		return res
-	}
-	var root map[string]any
-	if err := json.Unmarshal(data, &root); err != nil {
-		res.Error = memorypkg.RedactDiagnostic(err.Error())
-		return res
-	}
-	hooksMap, _ := root["hooks"].(map[string]any)
-	for _, event := range events {
-		if groupsContainManagedAgentHook(agentAsSlice(hooksMap[event]), host) {
-			res.ConfiguredEvents = append(res.ConfiguredEvents, event)
-		}
-	}
-	res.Configured = len(res.ConfiguredEvents) > 0
-	return res
+	return memorypkg.WritePrivateFile(path, encoded)
 }
 
 // DSH native plugin installation stages the bundled plugin into the private
 // agent-memory config dir and writes a cordis patch entry. The user's real DSH
 // profile is never edited automatically.
-func resolveDSHPluginSource(env MemoryCLIEnv, override string) (string, error) {
-	if strings.TrimSpace(override) != "" {
-		return filepath.Clean(override), nil
-	}
+func resolveDSHPluginSource(env MemoryCLIEnv) (string, error) {
 	if v, ok := env.lookupEnv("RAGFLOW_DSH_PLUGIN_SOURCE"); ok && strings.TrimSpace(v) != "" {
 		return filepath.Clean(v), nil
 	}
@@ -327,49 +246,53 @@ func resolveDSHPluginSource(env MemoryCLIEnv, override string) (string, error) {
 			return filepath.Clean(candidate), nil
 		}
 	}
-	return "", errors.New("DSH plugin source not found; pass --dsh-plugin-source or set RAGFLOW_DSH_PLUGIN_SOURCE")
+	return "", errors.New("DSH plugin source not found; set RAGFLOW_DSH_PLUGIN_SOURCE or run from the repository root")
 }
 
-func resolveDSHPluginTargetDir(configPath, override string, env MemoryCLIEnv) string {
-	if strings.TrimSpace(override) != "" {
-		return filepath.Clean(override)
-	}
+func resolveDSHPluginTargetDir(configPath string, env MemoryCLIEnv) string {
 	if v, ok := env.lookupEnv("RAGFLOW_DSH_PLUGIN_DIR"); ok && strings.TrimSpace(v) != "" {
 		return filepath.Clean(v)
 	}
 	return filepath.Join(filepath.Dir(configPath), "dsh-plugin")
 }
 
-type dshPluginInstallResult struct {
-	PluginDir string `json:"plugin_dir"`
-	PatchFile string `json:"patch_file"`
-	Source    string `json:"source"`
+var dshPluginFiles = []string{"package.json", "index.js", "adapter.js"}
+
+func checkDSHPatch(path, configPath string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if !bytes.HasPrefix(data, []byte("# RAGFlow Agent Memory native DSH plugin.")) || !strings.Contains(string(data), "\n        configPath: "+yamlSingleQuote(configPath)+"\n") {
+		return fmt.Errorf("DSH patch %s is not managed by this configuration", path)
+	}
+	return nil
 }
 
-func installDSHPlugin(sourceDir, targetDir, cliPath, configPath string) (*dshPluginInstallResult, error) {
-	if info, err := os.Stat(sourceDir); err != nil || !info.IsDir() {
-		return nil, fmt.Errorf("DSH plugin source directory %s is unavailable", sourceDir)
+func (i *hookInstall) installDSHPlugin(sourceDir, targetDir, cliPath, configPath string) error {
+	patchPath := filepath.Join(targetDir, "ragflow-memory.patch.yml")
+	if err := checkDSHPatch(patchPath, configPath); err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	if err := ensurePrivateDir(targetDir); err != nil {
-		return nil, err
+	if info, err := os.Stat(sourceDir); err != nil || !info.IsDir() {
+		return fmt.Errorf("DSH plugin source directory %s is unavailable", sourceDir)
+	}
+	if err := memorypkg.EnsurePrivateDir(targetDir); err != nil {
+		return err
 	}
 	pluginDir := filepath.Join(targetDir, "ragflow-memory")
-	if err := ensurePrivateDir(pluginDir); err != nil {
-		return nil, err
+	if err := memorypkg.EnsurePrivateDir(pluginDir); err != nil {
+		return err
 	}
-	for _, name := range []string{"package.json", "index.js", "adapter.js"} {
+	for _, name := range dshPluginFiles {
 		data, err := os.ReadFile(filepath.Join(sourceDir, name))
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) && name == "adapter.js" {
-				continue
-			}
-			return nil, fmt.Errorf("read DSH plugin %s: %w", name, err)
+			return fmt.Errorf("read DSH plugin %s: %w", name, err)
 		}
-		if err := atomicWritePrivateFile(pluginDir, filepath.Join(pluginDir, name), data); err != nil {
-			return nil, err
+		if err := i.write(filepath.Join(pluginDir, name), data); err != nil {
+			return err
 		}
 	}
-	patchPath := filepath.Join(targetDir, "ragflow-memory.patch.yml")
 	entryPath := filepath.ToSlash(filepath.Join(pluginDir, "index.js"))
 	patch := fmt.Sprintf(`# RAGFlow Agent Memory native DSH plugin.
 # Pass this file with dsh --patch, or merge its single insert entry into
@@ -381,31 +304,29 @@ func installDSHPlugin(sourceDir, targetDir, cliPath, configPath string) (*dshPlu
         cliPath: %s
         configPath: %s
 `, yamlSingleQuote(entryPath), yamlSingleQuote(cliPath), yamlSingleQuote(configPath))
-	if err := atomicWritePrivateFile(targetDir, patchPath, []byte(patch)); err != nil {
-		return nil, err
-	}
-	return &dshPluginInstallResult{PluginDir: pluginDir, PatchFile: patchPath, Source: sourceDir}, nil
+	return i.write(patchPath, []byte(patch))
 }
 
 func yamlSingleQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
 }
 
-func uninstallDSHPlugin(targetDir string) (bool, error) {
-	if strings.TrimSpace(targetDir) == "" {
-		return false, nil
-	}
-	changed := false
+func uninstallDSHPlugin(targetDir, configPath string) error {
 	patch := filepath.Join(targetDir, "ragflow-memory.patch.yml")
-	if _, err := os.Lstat(patch); err == nil {
-		if err := os.Remove(patch); err != nil {
-			return false, err
+	if err := checkDSHPatch(patch, configPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil
 		}
-		changed = true
+		return err
 	}
 	pluginDir := filepath.Join(targetDir, "ragflow-memory")
-	if err := os.RemoveAll(pluginDir); err != nil {
-		return changed, err
+	if info, err := os.Lstat(pluginDir); err == nil && !info.IsDir() {
+		return fmt.Errorf("invalid DSH plugin directory: %s", pluginDir)
 	}
-	return changed, nil
+	for _, name := range dshPluginFiles {
+		if err := os.Remove(filepath.Join(pluginDir, name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return os.Remove(patch)
 }

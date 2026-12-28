@@ -117,10 +117,10 @@ func resolveMemoryConfigPath(explicit string, hasExplicit bool, env MemoryCLIEnv
 		if strings.TrimSpace(explicit) == "" {
 			return "", errors.New("--config requires a file path")
 		}
-		return filepath.Clean(explicit), nil
+		return filepath.Abs(explicit)
 	}
 	if v, ok := env.lookupEnv("RAGFLOW_AGENT_MEMORY_CONFIG"); ok && strings.TrimSpace(v) != "" {
-		return filepath.Clean(v), nil
+		return filepath.Abs(v)
 	}
 	dir, err := env.userConfigDir()
 	if err != nil || strings.TrimSpace(dir) == "" {
@@ -133,7 +133,7 @@ func resolveMemoryConfigPath(explicit string, hasExplicit bool, env MemoryCLIEnv
 func resolveMemoryStateDir(env MemoryCLIEnv) (string, error) {
 	if v, ok := env.lookupEnv("RAGFLOW_AGENT_MEMORY_STATE_DIR"); ok && strings.TrimSpace(v) != "" {
 		root := filepath.Clean(v)
-		if err := ensurePrivateDir(root); err != nil {
+		if err := memorypkg.EnsurePrivateDir(root); err != nil {
 			return "", err
 		}
 		return root, nil
@@ -143,7 +143,7 @@ func resolveMemoryStateDir(env MemoryCLIEnv) (string, error) {
 		return "", fmt.Errorf("resolve user config directory: %w", err)
 	}
 	root := filepath.Join(dir, "ragflow", "agent-memory")
-	if err := ensurePrivateDir(root); err != nil {
+	if err := memorypkg.EnsurePrivateDir(root); err != nil {
 		return "", err
 	}
 	return root, nil
@@ -249,55 +249,4 @@ func memoryRemindersEnabled(cfg *memorypkg.FileConfig, target memorypkg.HostTarg
 		return *cfg.RemindEnabled
 	}
 	return true
-}
-
-func ensurePrivateDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("invalid private directory: %s", dir)
-	}
-	return os.Chmod(dir, 0o700)
-}
-
-func atomicWritePrivateFile(dir, path string, data []byte) error {
-	if err := ensurePrivateDir(dir); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".agent-memory-*")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(name)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(name, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
 }

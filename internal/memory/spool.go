@@ -33,7 +33,7 @@ import (
 )
 
 const (
-	SpoolVersion = 1
+	spoolVersion = 2
 
 	SpoolStatePending   = "pending"
 	SpoolStateConfirmed = "confirmed"
@@ -65,27 +65,15 @@ type SpoolTarget struct {
 	Identity   string `json:"identity"`
 }
 
-func (t SpoolTarget) GroupKey() string {
-	return SpoolKeyHash(t.InstanceID, t.ServerURL, t.Identity, t.MemoryID, t.Host, t.AgentID, t.UserID)
-}
-
-type SpoolSource struct {
-	Host      string `json:"host"`
-	SessionID string `json:"session_id"`
-	AgentID   string `json:"agent_id"`
-	UserID    string `json:"user_id"`
-}
-
 // SpoolTurn is the only per-turn file consumed by Desktop. Detailed host
 // events and half-turn state never enter this file.
 type SpoolTurn struct {
-	Version        int         `json:"version"`
-	TurnID         string      `json:"turn_id"`
-	Target         SpoolTarget `json:"target"`
-	Source         SpoolSource `json:"source"`
-	ConversationAt string      `json:"conversation_at"`
-	CompletedAt    time.Time   `json:"completed_at"`
-	Turn           Turn        `json:"turn"`
+	Version     int         `json:"version"`
+	TurnID      string      `json:"turn_id"`
+	Target      SpoolTarget `json:"target"`
+	SessionID   string      `json:"session_id"`
+	CompletedAt time.Time   `json:"completed_at"`
+	Turn        Turn        `json:"turn"`
 }
 
 // SpoolSnapshot keeps only the already-redacted question, safe attachment
@@ -95,14 +83,16 @@ type SpoolSnapshot struct {
 	Version        int          `json:"version"`
 	TurnID         string       `json:"turn_id"`
 	Target         SpoolTarget  `json:"target"`
-	Host           string       `json:"host"`
 	SessionID      string       `json:"session_id"`
 	ConversationAt string       `json:"conversation_at"`
 	Prompt         string       `json:"prompt,omitempty"`
 	Attachments    []Attachment `json:"attachments,omitempty"`
 	CWD            string       `json:"cwd,omitempty"`
 	CreatedAt      time.Time    `json:"created_at"`
-	ExpiresAt      time.Time    `json:"expires_at"`
+}
+
+func (snap SpoolSnapshot) Expired(now time.Time) bool {
+	return now.After(snap.CreatedAt.Add(SpoolSnapshotMaxAge))
 }
 
 // SpoolSession is small reminder/sequence metadata. It never contains turn
@@ -115,10 +105,8 @@ type SpoolSession struct {
 	TurnCount        int             `json:"turn_count"`
 	Reminded         bool            `json:"reminded,omitempty"`
 	CompactedPending bool            `json:"compacted_pending,omitempty"`
-	LastRemindedTurn string          `json:"last_reminded_turn_id,omitempty"`
 	SeenTurns        map[string]bool `json:"seen_turns,omitempty"`
 	CompletedTurns   map[string]bool `json:"completed_turns,omitempty"`
-	UpdatedAt        time.Time       `json:"updated_at"`
 }
 
 type SpoolSessionEnded struct {
@@ -131,17 +119,17 @@ type SpoolSessionEnded struct {
 // SpoolManifest fixes a batch before its first delivery. It stores references
 // to immutable turn files, never a copy of their content.
 type SpoolManifest struct {
-	Version        int                   `json:"version"`
-	BatchID        string                `json:"batch_id"`
-	IdempotencyKey string                `json:"idempotency_key"`
-	Target         SpoolTarget           `json:"target"`
-	Source         SpoolSource           `json:"source"`
-	State          string                `json:"state"`
-	Members        []SpoolManifestMember `json:"members"`
-	CreatedAt      time.Time             `json:"created_at"`
-	UpdatedAt      time.Time             `json:"updated_at"`
-	RawID          string                `json:"raw_id,omitempty"`
-	LastReason     string                `json:"last_reason,omitempty"`
+	Version           int                   `json:"version"`
+	BatchID           string                `json:"batch_id"`
+	IdempotencyKey    string                `json:"idempotency_key"`
+	Target            SpoolTarget           `json:"target"`
+	SessionID         string                `json:"session_id"`
+	State             string                `json:"state"`
+	Members           []SpoolManifestMember `json:"members"`
+	CreatedAt         time.Time             `json:"created_at"`
+	OldestCompletedAt time.Time             `json:"oldest_completed_at"`
+	RawID             string                `json:"raw_id,omitempty"`
+	LastReason        string                `json:"last_reason,omitempty"`
 }
 
 type SpoolManifestMember struct {
@@ -151,7 +139,7 @@ type SpoolManifestMember struct {
 	KeepExecution *int   `json:"keep_execution,omitempty"`
 }
 
-func SpoolKeyHash(parts ...string) string {
+func spoolKeyHash(parts ...string) string {
 	h := sha256.New()
 	for i, part := range parts {
 		if i > 0 {
@@ -163,41 +151,41 @@ func SpoolKeyHash(parts ...string) string {
 }
 
 func SpoolTurnFileName(host, sessionID, turnID string) string {
-	return "turn-" + SpoolKeyHash(host, sessionID, turnID) + ".json"
+	return "turn-" + spoolKeyHash(host, sessionID, turnID) + ".json"
 }
 
 func SpoolManifestFileName(batchID string) string {
-	return "batch-" + SpoolKeyHash(batchID) + ".json"
+	return "batch-" + spoolKeyHash(batchID) + ".json"
 }
 
-func SpoolSnapshotFileName(host, sessionID, turnID string) string {
-	return "snap-" + SpoolKeyHash(host, sessionID, turnID) + ".json"
+func spoolSnapshotFileName(host, sessionID, turnID string) string {
+	return "snap-" + spoolKeyHash(host, sessionID, turnID) + ".json"
 }
 
-func SpoolSessionFileName(host, memoryID, sessionID string) string {
-	return "sess-" + SpoolKeyHash(host, memoryID, sessionID) + ".json"
+func spoolSessionFileName(host, memoryID, sessionID string) string {
+	return "sess-" + spoolKeyHash(host, memoryID, sessionID) + ".json"
 }
 
-func SpoolEndedFileName(host, sessionID string) string {
-	return "end-" + SpoolKeyHash(host, sessionID) + ".json"
+func spoolEndedFileName(host, sessionID string) string {
+	return "end-" + spoolKeyHash(host, sessionID) + ".json"
 }
 
 type SpoolStore struct {
-	StateDir string
+	dir string
 }
 
 func OpenSpoolStore(stateDir string) *SpoolStore {
-	return &SpoolStore{StateDir: filepath.Clean(stateDir)}
+	return &SpoolStore{dir: filepath.Join(stateDir, "spool", fmt.Sprintf("v%d", spoolVersion))}
 }
 
-func (s *SpoolStore) root() string         { return filepath.Join(s.StateDir, "spool") }
-func (s *SpoolStore) turnsDir() string     { return filepath.Join(s.root(), spoolDirTurns) }
-func (s *SpoolStore) manifestsDir() string { return filepath.Join(s.root(), spoolDirManifests) }
-func (s *SpoolStore) snapshotsDir() string { return filepath.Join(s.root(), spoolDirSnapshots) }
-func (s *SpoolStore) sessionsDir() string  { return filepath.Join(s.root(), spoolDirSessions) }
-func (s *SpoolStore) endedDir() string     { return filepath.Join(s.root(), spoolDirEnded) }
+func (s *SpoolStore) turnsDir() string     { return filepath.Join(s.dir, spoolDirTurns) }
+func (s *SpoolStore) manifestsDir() string { return filepath.Join(s.dir, spoolDirManifests) }
+func (s *SpoolStore) snapshotsDir() string { return filepath.Join(s.dir, spoolDirSnapshots) }
+func (s *SpoolStore) sessionsDir() string  { return filepath.Join(s.dir, spoolDirSessions) }
+func (s *SpoolStore) endedDir() string     { return filepath.Join(s.dir, spoolDirEnded) }
 
-func ensureSpoolPrivateDir(dir string) error {
+// EnsurePrivateDir creates a private directory and rejects symlinks.
+func EnsurePrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -206,35 +194,35 @@ func ensureSpoolPrivateDir(dir string) error {
 		return err
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("invalid spool directory: %s", dir)
+		return fmt.Errorf("invalid private directory: %s", dir)
 	}
 	return os.Chmod(dir, 0o700)
 }
 
 func (s *SpoolStore) ensureDirs() error {
-	for _, dir := range []string{s.root(), s.turnsDir(), s.manifestsDir(), s.snapshotsDir(), s.sessionsDir(), s.endedDir()} {
-		if err := ensureSpoolPrivateDir(dir); err != nil {
+	for _, dir := range []string{filepath.Dir(s.dir), s.dir, s.turnsDir(), s.manifestsDir(), s.snapshotsDir(), s.sessionsDir(), s.endedDir()} {
+		if err := EnsurePrivateDir(dir); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func writePrivateAtomic(dir, path string, data []byte) error {
-	if err := ensureSpoolPrivateDir(dir); err != nil {
+// WritePrivateFile atomically publishes a private file in its destination directory.
+func WritePrivateFile(path string, data []byte) error {
+	if err := EnsurePrivateDir(filepath.Dir(path)); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".spool-*")
+	return writeAtomicFile(path, data)
+}
+
+func writeAtomicFile(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".agent-memory-*")
 	if err != nil {
 		return err
 	}
 	name := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(name)
-		}
-	}()
+	defer os.Remove(name)
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
 		return err
@@ -250,11 +238,7 @@ func writePrivateAtomic(dir, path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(name, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return os.Rename(name, path)
 }
 
 func readJSONFile(path string, out any) error {
@@ -277,7 +261,7 @@ func readJSONFile(path string, out any) error {
 	return nil
 }
 
-func (s *SpoolStore) listJSON(dir string) ([]string, error) {
+func listSpoolFiles(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -296,7 +280,6 @@ func (s *SpoolStore) listJSON(dir string) ([]string, error) {
 		}
 		names = append(names, name)
 	}
-	sort.Strings(names)
 	return names, nil
 }
 
@@ -319,24 +302,20 @@ func (s *SpoolStore) UsageBytes() int64 {
 	return total
 }
 
-func ValidateSpoolTurn(t SpoolTurn) *Error {
-	if t.Version != 0 && t.Version != SpoolVersion {
+func validateSpoolTurn(t SpoolTurn) *Error {
+	if t.Version != spoolVersion {
 		return InvalidArgument("unsupported spool turn version")
 	}
 	if strings.TrimSpace(t.TurnID) == "" || utf8.RuneCountInString(t.TurnID) > 256 {
 		return InvalidArgument("spool turn_id is required")
 	}
-	if strings.TrimSpace(t.Target.MemoryID) == "" || strings.TrimSpace(t.Target.Host) == "" ||
-		strings.TrimSpace(t.Source.Host) == "" || strings.TrimSpace(t.Source.SessionID) == "" {
+	if strings.TrimSpace(t.Target.MemoryID) == "" || strings.TrimSpace(t.Target.Host) == "" || strings.TrimSpace(t.SessionID) == "" {
 		return InvalidArgument("spool target and source are required")
 	}
 	if host, err := NormalizeHost(t.Target.Host); err != nil || host != t.Target.Host {
 		return InvalidArgument("spool target host must be canonical")
 	}
-	if host, err := NormalizeHost(t.Source.Host); err != nil || host != t.Source.Host || host != t.Target.Host {
-		return InvalidArgument("spool source host must match target host")
-	}
-	for _, v := range []string{t.Target.MemoryID, t.Target.AgentID, t.Target.UserID, t.Target.Identity, t.Source.SessionID, t.Target.ServerURL, t.Target.InstanceID} {
+	for _, v := range []string{t.Target.MemoryID, t.Target.AgentID, t.Target.UserID, t.Target.Identity, t.SessionID, t.Target.ServerURL, t.Target.InstanceID} {
 		if len(v) > 1024 {
 			return InvalidArgument("spool target or source field is too long")
 		}
@@ -348,11 +327,9 @@ func ValidateSpoolTurn(t SpoolTurn) *Error {
 }
 
 func (s *SpoolStore) PublishTurn(t SpoolTurn, maxBytes int64) error {
-	if e := ValidateSpoolTurn(t); e != nil {
+	t.Version = spoolVersion
+	if e := validateSpoolTurn(t); e != nil {
 		return e
-	}
-	if t.Version == 0 {
-		t.Version = SpoolVersion
 	}
 	encoded, err := json.MarshalIndent(t, "", "  ")
 	if err != nil {
@@ -365,31 +342,35 @@ func (s *SpoolStore) PublishTurn(t SpoolTurn, maxBytes int64) error {
 	if err := s.ensureDirs(); err != nil {
 		return err
 	}
-	path := filepath.Join(s.turnsDir(), SpoolTurnFileName(t.Source.Host, t.Source.SessionID, t.TurnID))
+	path := filepath.Join(s.turnsDir(), SpoolTurnFileName(t.Target.Host, t.SessionID, t.TurnID))
 	if _, statErr := os.Lstat(path); statErr == nil {
 		return nil
 	}
 	if s.UsageBytes()+int64(len(encoded)) > maxBytes {
 		return ErrSpoolCapacity
 	}
-	return writePrivateAtomic(s.turnsDir(), path, encoded)
+	return WritePrivateFile(path, encoded)
 }
 
 // ReplaceSnapshot updates an existing snapshot atomically (used only to merge
 // additional already-redacted attachment metadata for the same turn).
+func writeSpoolJSON(path string, value any) error {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return WritePrivateFile(path, append(encoded, '\n'))
+}
+
 func (s *SpoolStore) ReplaceSnapshot(snap SpoolSnapshot) error {
-	if snap.TurnID == "" || snap.Host == "" || snap.SessionID == "" || snap.Target.MemoryID == "" {
+	if snap.TurnID == "" || snap.Target.Host == "" || snap.SessionID == "" || snap.Target.MemoryID == "" {
 		return InvalidArgument("snapshot is incomplete")
 	}
 	if err := s.ensureDirs(); err != nil {
 		return err
 	}
-	snap.Version = SpoolVersion
-	encoded, err := json.MarshalIndent(snap, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writePrivateAtomic(s.snapshotsDir(), s.SnapshotPath(snap.Host, snap.SessionID, snap.TurnID), append(encoded, '\n'))
+	snap.Version = spoolVersion
+	return writeSpoolJSON(s.snapshotPath(snap.Target.Host, snap.SessionID, snap.TurnID), snap)
 }
 
 func (s *SpoolStore) ReadTurnFile(name string) (SpoolTurn, error) {
@@ -400,17 +381,14 @@ func (s *SpoolStore) ReadTurnFile(name string) (SpoolTurn, error) {
 	if err := readJSONFile(filepath.Join(s.turnsDir(), name), &turn); err != nil {
 		return SpoolTurn{}, err
 	}
-	if turn.Version != SpoolVersion {
-		return SpoolTurn{}, fmt.Errorf("unsupported spool turn version %d", turn.Version)
-	}
-	if e := ValidateSpoolTurn(turn); e != nil {
+	if e := validateSpoolTurn(turn); e != nil {
 		return SpoolTurn{}, e
 	}
 	return turn, nil
 }
 
 func (s *SpoolStore) ListTurnFiles() ([]string, error) {
-	return s.listJSON(s.turnsDir())
+	return listSpoolFiles(s.turnsDir())
 }
 
 func (s *SpoolStore) RemoveTurnFile(name string) error {
@@ -424,35 +402,26 @@ func (s *SpoolStore) RemoveTurnFile(name string) error {
 	return err
 }
 
-func (s *SpoolStore) SnapshotPath(host, sessionID, turnID string) string {
-	return filepath.Join(s.snapshotsDir(), SpoolSnapshotFileName(host, sessionID, turnID))
+func (s *SpoolStore) snapshotPath(host, sessionID, turnID string) string {
+	return filepath.Join(s.snapshotsDir(), spoolSnapshotFileName(host, sessionID, turnID))
 }
 
 func (s *SpoolStore) SaveSnapshot(snap SpoolSnapshot) (bool, error) {
-	if snap.Version == 0 {
-		snap.Version = SpoolVersion
-	}
-	if snap.TurnID == "" || snap.Host == "" || snap.SessionID == "" || snap.Target.MemoryID == "" {
+	snap.Version = spoolVersion
+	if snap.TurnID == "" || snap.Target.Host == "" || snap.SessionID == "" || snap.Target.MemoryID == "" {
 		return false, InvalidArgument("snapshot is incomplete")
 	}
 	if snap.CreatedAt.IsZero() {
 		snap.CreatedAt = time.Now()
 	}
-	if snap.ExpiresAt.IsZero() {
-		snap.ExpiresAt = snap.CreatedAt.Add(SpoolSnapshotMaxAge)
-	}
 	if err := s.ensureDirs(); err != nil {
 		return false, err
 	}
-	path := s.SnapshotPath(snap.Host, snap.SessionID, snap.TurnID)
+	path := s.snapshotPath(snap.Target.Host, snap.SessionID, snap.TurnID)
 	if _, err := os.Lstat(path); err == nil {
 		return false, nil
 	}
-	encoded, err := json.MarshalIndent(snap, "", "  ")
-	if err != nil {
-		return false, err
-	}
-	if err := writePrivateAtomic(s.snapshotsDir(), path, append(encoded, '\n')); err != nil {
+	if err := writeSpoolJSON(path, snap); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -460,14 +429,17 @@ func (s *SpoolStore) SaveSnapshot(snap SpoolSnapshot) (bool, error) {
 
 func (s *SpoolStore) ReadSnapshot(host, sessionID, turnID string) (*SpoolSnapshot, error) {
 	var snap SpoolSnapshot
-	if err := readJSONFile(s.SnapshotPath(host, sessionID, turnID), &snap); err != nil {
+	if err := readJSONFile(s.snapshotPath(host, sessionID, turnID), &snap); err != nil {
 		return nil, err
+	}
+	if snap.Version != spoolVersion || snap.Target.Host != host || snap.SessionID != sessionID || snap.TurnID != turnID {
+		return nil, InvalidArgument("invalid spool snapshot")
 	}
 	return &snap, nil
 }
 
 func (s *SpoolStore) DeleteSnapshot(host, sessionID, turnID string) error {
-	err := os.Remove(s.SnapshotPath(host, sessionID, turnID))
+	err := os.Remove(s.snapshotPath(host, sessionID, turnID))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -475,7 +447,7 @@ func (s *SpoolStore) DeleteSnapshot(host, sessionID, turnID string) error {
 }
 
 func (s *SpoolStore) ListSnapshots(host, sessionID string) ([]SpoolSnapshot, error) {
-	names, err := s.listJSON(s.snapshotsDir())
+	names, err := listSpoolFiles(s.snapshotsDir())
 	if err != nil {
 		return nil, err
 	}
@@ -485,7 +457,7 @@ func (s *SpoolStore) ListSnapshots(host, sessionID string) ([]SpoolSnapshot, err
 		if readJSONFile(filepath.Join(s.snapshotsDir(), name), &snap) != nil {
 			continue
 		}
-		if snap.Host != host || snap.SessionID != sessionID {
+		if snap.Version != spoolVersion || snap.Target.Host != host || snap.SessionID != sessionID {
 			continue
 		}
 		out = append(out, snap)
@@ -505,42 +477,38 @@ func (s *SpoolStore) DeleteSnapshotsForSession(host, sessionID string) error {
 		return err
 	}
 	for _, snap := range snaps {
-		if err := s.DeleteSnapshot(snap.Host, snap.SessionID, snap.TurnID); err != nil {
+		if err := s.DeleteSnapshot(snap.Target.Host, snap.SessionID, snap.TurnID); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *SpoolStore) PruneSnapshots(now time.Time) (int, error) {
-	names, err := s.listJSON(s.snapshotsDir())
+func (s *SpoolStore) PruneSnapshots(now time.Time) error {
+	names, err := listSpoolFiles(s.snapshotsDir())
 	if err != nil {
-		return 0, err
+		return err
 	}
-	removed := 0
 	for _, name := range names {
 		path := filepath.Join(s.snapshotsDir(), name)
 		var snap SpoolSnapshot
-		if readJSONFile(path, &snap) != nil || (!snap.ExpiresAt.IsZero() && now.After(snap.ExpiresAt)) ||
-			(snap.ExpiresAt.IsZero() && snap.CreatedAt.Add(SpoolSnapshotMaxAge).Before(now)) {
-			if os.Remove(path) == nil {
-				removed++
-			}
+		if readJSONFile(path, &snap) != nil || snap.Expired(now) {
+			_ = os.Remove(path)
 		}
 	}
-	return removed, nil
+	return nil
 }
 
-func (s *SpoolStore) SessionPath(host, memoryID, sessionID string) string {
-	return filepath.Join(s.sessionsDir(), SpoolSessionFileName(host, memoryID, sessionID))
+func (s *SpoolStore) sessionPath(host, memoryID, sessionID string) string {
+	return filepath.Join(s.sessionsDir(), spoolSessionFileName(host, memoryID, sessionID))
 }
 
 func (s *SpoolStore) LoadSession(host, memoryID, sessionID string) (*SpoolSession, error) {
 	var sess SpoolSession
-	if err := readJSONFile(s.SessionPath(host, memoryID, sessionID), &sess); err != nil {
+	if err := readJSONFile(s.sessionPath(host, memoryID, sessionID), &sess); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return &SpoolSession{
-				Version: SpoolVersion, Host: host, MemoryID: memoryID, SessionID: sessionID,
+				Version: spoolVersion, Host: host, MemoryID: memoryID, SessionID: sessionID,
 				SeenTurns: map[string]bool{}, CompletedTurns: map[string]bool{},
 			}, nil
 		}
@@ -552,7 +520,9 @@ func (s *SpoolStore) LoadSession(host, memoryID, sessionID string) (*SpoolSessio
 	if sess.CompletedTurns == nil {
 		sess.CompletedTurns = map[string]bool{}
 	}
-	sess.Version = SpoolVersion
+	if sess.Version != spoolVersion {
+		return nil, InvalidArgument("invalid spool session")
+	}
 	return &sess, nil
 }
 
@@ -563,16 +533,12 @@ func (s *SpoolStore) SaveSession(sess *SpoolSession) error {
 	if err := s.ensureDirs(); err != nil {
 		return err
 	}
-	sess.Version = SpoolVersion
-	encoded, err := json.MarshalIndent(sess, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writePrivateAtomic(s.sessionsDir(), s.SessionPath(sess.Host, sess.MemoryID, sess.SessionID), append(encoded, '\n'))
+	sess.Version = spoolVersion
+	return writeSpoolJSON(s.sessionPath(sess.Host, sess.MemoryID, sess.SessionID), sess)
 }
 
 func (s *SpoolStore) DeleteSessionsForHostSession(host, sessionID string) error {
-	names, err := s.listJSON(s.sessionsDir())
+	names, err := listSpoolFiles(s.sessionsDir())
 	if err != nil {
 		return err
 	}
@@ -592,19 +558,15 @@ func (s *SpoolStore) DeleteSessionsForHostSession(host, sessionID string) error 
 }
 
 func (s *SpoolStore) endedPath(host, sessionID string) string {
-	return filepath.Join(s.endedDir(), SpoolEndedFileName(host, sessionID))
+	return filepath.Join(s.endedDir(), spoolEndedFileName(host, sessionID))
 }
 
 func (s *SpoolStore) WriteSessionEnded(host, sessionID string, now time.Time) error {
 	if err := s.ensureDirs(); err != nil {
 		return err
 	}
-	marker := SpoolSessionEnded{Version: SpoolVersion, Host: host, SessionID: sessionID, EndedAt: now}
-	encoded, err := json.MarshalIndent(marker, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writePrivateAtomic(s.endedDir(), s.endedPath(host, sessionID), append(encoded, '\n'))
+	marker := SpoolSessionEnded{Version: spoolVersion, Host: host, SessionID: sessionID, EndedAt: now}
+	return writeSpoolJSON(s.endedPath(host, sessionID), marker)
 }
 
 func (s *SpoolStore) SessionEnded(host, sessionID string) bool {
@@ -612,7 +574,7 @@ func (s *SpoolStore) SessionEnded(host, sessionID string) bool {
 	if readJSONFile(s.endedPath(host, sessionID), &marker) != nil {
 		return false
 	}
-	return marker.Host == host && marker.SessionID == sessionID
+	return marker.Version == spoolVersion && marker.Host == host && marker.SessionID == sessionID
 }
 
 func (s *SpoolStore) ClearSessionEnded(host, sessionID string) error {
@@ -624,7 +586,7 @@ func (s *SpoolStore) ClearSessionEnded(host, sessionID string) error {
 }
 
 func (s *SpoolStore) PruneSessionEnded(now time.Time) {
-	names, err := s.listJSON(s.endedDir())
+	names, err := listSpoolFiles(s.endedDir())
 	if err != nil {
 		return
 	}
@@ -638,7 +600,7 @@ func (s *SpoolStore) PruneSessionEnded(now time.Time) {
 }
 
 func (s *SpoolStore) ListManifestFiles() ([]string, error) {
-	return s.listJSON(s.manifestsDir())
+	return listSpoolFiles(s.manifestsDir())
 }
 
 func (s *SpoolStore) ReadManifest(name string) (*SpoolManifest, error) {
@@ -649,10 +611,10 @@ func (s *SpoolStore) ReadManifest(name string) (*SpoolManifest, error) {
 	if err := readJSONFile(filepath.Join(s.manifestsDir(), name), &manifest); err != nil {
 		return nil, err
 	}
-	if manifest.Version != SpoolVersion {
+	if manifest.Version != spoolVersion {
 		return nil, fmt.Errorf("unsupported manifest version %d", manifest.Version)
 	}
-	if manifest.BatchID == "" || manifest.IdempotencyKey == "" || len(manifest.Members) == 0 || manifest.Target.MemoryID == "" {
+	if manifest.BatchID == "" || manifest.IdempotencyKey == "" || len(manifest.Members) == 0 || manifest.Target.MemoryID == "" || manifest.SessionID == "" || manifest.OldestCompletedAt.IsZero() {
 		return nil, fmt.Errorf("manifest is incomplete")
 	}
 	return &manifest, nil
@@ -665,15 +627,28 @@ func (s *SpoolStore) SaveManifest(manifest *SpoolManifest) error {
 	if err := s.ensureDirs(); err != nil {
 		return err
 	}
-	manifest.Version = SpoolVersion
-	encoded, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writePrivateAtomic(s.manifestsDir(), filepath.Join(s.manifestsDir(), SpoolManifestFileName(manifest.BatchID)), append(encoded, '\n'))
+	manifest.Version = spoolVersion
+	return writeSpoolJSON(filepath.Join(s.manifestsDir(), SpoolManifestFileName(manifest.BatchID)), manifest)
 }
 
-func (s *SpoolStore) RemoveManifest(batchID string) error {
+func (s *SpoolStore) ReadBatch(batchID string) (*SpoolManifest, error) {
+	manifest, err := s.ReadManifest(SpoolManifestFileName(batchID))
+	if err != nil || manifest.BatchID != batchID {
+		return nil, fmt.Errorf("batch %q was not found in the local spool", batchID)
+	}
+	return manifest, nil
+}
+
+func (s *SpoolStore) RemoveBatch(manifest *SpoolManifest) error {
+	for _, member := range manifest.Members {
+		if err := s.RemoveTurnFile(member.File); err != nil {
+			return err
+		}
+	}
+	return s.removeManifest(manifest.BatchID)
+}
+
+func (s *SpoolStore) removeManifest(batchID string) error {
 	err := os.Remove(filepath.Join(s.manifestsDir(), SpoolManifestFileName(batchID)))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil

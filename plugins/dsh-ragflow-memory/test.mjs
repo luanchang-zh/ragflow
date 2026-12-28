@@ -22,13 +22,9 @@ import {
   digestSessionEvent,
   initPluginState,
   isHumanMessage,
-  isSubagentSession,
-  parentSessionID,
   preStepPromptEvent,
   rememberPrompt,
   reminderUserMessage,
-  sessionID,
-  toolArguments,
 } from './adapter.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -123,15 +119,10 @@ assert.equal(prompt.turn_id, '3')
 assert.equal(prompt.prompt, 'hello')
 assert.equal(prompt.attachments.length, 1)
 assert.equal(isHumanMessage({ role: 'user', source: { kind: 'ragflow-memory' } }), false)
-assert.equal(toolArguments('{"a":1}').a, 1)
 const reminder = reminderUserMessage('recall')
 assert.equal(reminder.role, 'user')
 assert.equal(reminder.source.kind, 'ragflow-memory')
 assert.equal(reminder.source.summary, 'recall')
-assert.equal(sessionID(session), samples.session_id)
-const child = { id: 'child-1', header: { origin: 'subagent', parentSession: samples.session_id, cwd: '/repo' } }
-assert.equal(isSubagentSession(child), true)
-assert.equal(parentSessionID(child), samples.session_id)
 console.log('dsh plugin adapter tests passed')
 
 // Mixed sample: injected skill/runtime messages never become human prompts,

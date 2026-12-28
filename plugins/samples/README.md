@@ -1,13 +1,8 @@
 # Offline host protocol samples
 
-These files are offline fixtures for adapter and queue tests. They are not
-recordings from real hosts and were not read from a user transcript.
-
-- `codex/`: command hook JSON using Codex's `hook_event_name` fields.
-- `dsh/session_events.json`: native DSH session-log event vocabulary
-  (`session/created`, `turn/start`, `user/message`, `step/start`, `tool/call`,
-  `tool/result`, `assistant/message`, `turn/end`) for the plugin digest tests.
-- `workbuddy/`: WorkBuddy desktop hook JSON.
+The DSH adapter tests use two synthetic session logs. The basic log covers
+turn boundaries and call/result pairing. The mixed log covers injected
+messages, hidden reasoning and out-of-order results.
 
 ## WorkBuddy protocol fields and limits
 

@@ -262,37 +262,7 @@ func SaveFileConfig(path string, cfg *FileConfig) error {
 		return err
 	}
 	encoded = append(encoded, '\n')
-	tmp, err := os.CreateTemp(dir, ".agent-memory-*.json")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(name)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(encoded); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(name, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return writeAtomicFile(path, encoded)
 }
 
 // DefaultConfigPath resolves the trusted local Agent Memory config path shared
