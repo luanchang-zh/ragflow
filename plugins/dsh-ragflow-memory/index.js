@@ -1,10 +1,48 @@
 // Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 
 export const name = 'ragflow-memory'
 export const inject = ['sessions', 'sessionPersistence']
+
+const CLI_TIMEOUT_MS = 15000
+
+export function deliverTurn(body, cliPath = 'ragflow-cli') {
+  const exe = typeof cliPath === 'string' && cliPath.trim() ? cliPath : 'ragflow-cli'
+  return new Promise((resolve, reject) => {
+    let child
+    try {
+      child = spawn(exe, ['capture-memory', 'dsh'], {
+        stdio: ['pipe', 'ignore', 'ignore'],
+        shell: false,
+        windowsHide: true,
+      })
+    } catch (err) {
+      reject(err)
+      return
+    }
+    let settled = false
+    let timer
+    const finish = err => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (err) reject(err)
+      else resolve()
+    }
+    timer = setTimeout(() => {
+      child.kill('SIGKILL')
+      finish(new Error('memory hook CLI timed out'))
+    }, CLI_TIMEOUT_MS)
+    timer.unref?.()
+    child.on('error', err => finish(err))
+    child.on('close', code => finish(code === 0 ? undefined : new Error(`memory hook CLI exited with code ${code}`)))
+    child.stdin.on('error', () => {})
+    child.stdin.end(body)
+  })
+}
 
 function publicText(content) {
   if (typeof content === 'string') return content
@@ -66,7 +104,8 @@ function pair(turn, id, call, response) {
 
 // Only the completed turn crosses the plugin boundary. The host owns the
 // durable log, including its compression, schema version and storage location.
-export function apply(ctx, { onTurn } = {}) {
+export function apply(ctx, options = {}) {
+  const { onTurn, cliPath } = options
   const jobs = new Map()
   const starts = new WeakMap()
   ctx.on('session/event', (session, event) => {
@@ -98,7 +137,7 @@ export function apply(ctx, { onTurn } = {}) {
       const body = readTurn(session.id, id, records.slice(index))
       if (!body) return
       if (onTurn) return onTurn(body)
-      ctx.emit('ragflow-memory/turn', body)
+      return deliverTurn(body, cliPath)
     }).catch(() => ctx.logger.warn('Unable to capture the completed DSH turn'))
     jobs.set(session.id, job)
     void job.finally(() => {

@@ -29,6 +29,9 @@ import (
 )
 
 func main() {
+	if cli.IsMemoryHookCommand(os.Args[1:]) {
+		os.Exit(cli.RunMemoryHookCommand(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+	}
 
 	var err error
 	cli.Arguments, err = cli.ParseArgs(os.Args[1:])

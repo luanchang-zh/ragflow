@@ -739,6 +739,9 @@ Commands:
     install-skill <space> <path|url> [options]  Install a skill from local path or remote URL
     uninstall-skill <space> <skill-name>         Remove an installed skill
     search skills -q <query> [--space space1]   Search skills in a space
+  Memory Hook commands:
+    install-hook <host> <memory_id>             Install or update a host Stop hook (hosts: codex, dsh, workbuddy)
+    uninstall-hook <host>                       Remove a host memory hook
   If no command is provided, CLI runs in interactive mode.`)
 }
 
