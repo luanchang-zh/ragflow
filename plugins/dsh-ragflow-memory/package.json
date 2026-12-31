@@ -1,0 +1,6 @@
+{
+  "name": "ragflow-memory",
+  "private": true,
+  "type": "module",
+  "main": "index.js"
+}

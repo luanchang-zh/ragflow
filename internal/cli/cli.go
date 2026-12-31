@@ -33,6 +33,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"ragflow/internal/cli/filesystem"
+	"ragflow/internal/cli/hook"
 )
 
 type APIServerConfig struct {
@@ -53,6 +54,9 @@ type ConfigFile struct {
 	UserName     string                      `yaml:"user_name"` // default API server user name
 	Password     string                      `yaml:"password"`  // default API server password
 	APIServerMap map[string]*APIServerConfig `yaml:"api_servers"`
+	Memory       struct {
+		Capture hook.CaptureConfig `yaml:"capture"`
+	} `yaml:"memory"`
 }
 
 // OutputFormat represents the output format type
@@ -106,6 +110,7 @@ type AdminModeConfig struct {
 }
 
 type APIModeConfig struct {
+	Capture          hook.CaptureConfig
 	CurrentAPIServer string
 	APIServerMap     map[string]*APIServerConfig
 }
@@ -204,7 +209,7 @@ func ReadAPIServerConfig(defaultApiServerConfig *APIServerConfig, configFile str
 		defaultApiServerConfig.Port = 9380
 	}
 
-	APIClientConfig := &APIModeConfig{}
+	APIClientConfig := &APIModeConfig{Capture: config.Memory.Capture}
 
 	APIClientConfig.APIServerMap = config.APIServerMap
 	if APIClientConfig.APIServerMap == nil {
