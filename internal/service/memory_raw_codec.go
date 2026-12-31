@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -34,6 +35,7 @@ type memoryRawTurnMeta struct {
 	AssistantStart int
 	AssistantEnd   int
 	ConversationAt string
+	Execution      map[string][][3]int
 }
 
 type memoryRenderedRaw struct {
@@ -41,7 +43,10 @@ type memoryRenderedRaw struct {
 	Turns   []memoryRawTurnMeta
 }
 
-// Raw and the compiler share one transcript so evidence byte ranges address the stored text.
+// renderMemoryRawContent renders a batch with the exact baseline transcript
+// shape while recording each turn's answer spans. Optional execution evidence
+// is appended inside its turn only when the input passes validation; malformed
+// execution data is omitted without discarding the question and answer.
 func renderMemoryRawContent(turns []MemoryTurn) memoryRenderedRaw {
 	var b strings.Builder
 	rendered := make([]memoryRawTurnMeta, 0, len(turns))
@@ -53,6 +58,9 @@ func renderMemoryRawContent(turns []MemoryTurn) memoryRenderedRaw {
 			AssistantStart: assistantStart,
 			AssistantEnd:   assistantEnd,
 			ConversationAt: memoryRawTurnTime(turn),
+		}
+		if execution := normalizeMemoryTurnExecution(turn.Execution); len(execution) > 0 {
+			meta.Execution = appendMemoryTurnExecution(&b, execution)
 		}
 		rendered = append(rendered, meta)
 	}
@@ -66,12 +74,91 @@ func memoryRawTurnTime(turn MemoryTurn) string {
 	return turn.CreatedAt
 }
 
+func validMemorySectionKind(kind string) bool {
+	return kind != "" && strings.TrimSpace(kind) == kind && !strings.ContainsAny(kind, "[]\r\n") && utf8.ValidString(kind)
+}
+
+func normalizeMemorySectionStatus(status string) (string, bool) {
+	switch status {
+	case "", "unknown":
+		return "unknown", true
+	case "success", "failed", "interrupted":
+		return status, true
+	default:
+		return "", false
+	}
+}
+
+func memorySectionStatusCode(status string) int {
+	switch status {
+	case "success":
+		return 1
+	case "failed":
+		return 2
+	case "interrupted":
+		return 3
+	default:
+		return 0
+	}
+}
+
+func memorySectionStatusFromCode(code int) (string, bool) {
+	switch code {
+	case 0:
+		return "unknown", true
+	case 1:
+		return "success", true
+	case 2:
+		return "failed", true
+	case 3:
+		return "interrupted", true
+	default:
+		return "", false
+	}
+}
+
+// Validate and copy each execution record independently. Adjacent records with
+// the same kind, status or identical text (such as retries) stay separate.
+func normalizeMemoryTurnExecution(sections []MemoryExecutionSection) []MemoryExecutionSection {
+	if len(sections) == 0 {
+		return nil
+	}
+	normalized := make([]MemoryExecutionSection, 0, len(sections))
+	for _, section := range sections {
+		if !validMemorySectionKind(section.Kind) || section.Text == "" || !utf8.ValidString(section.Text) {
+			return nil
+		}
+		status, ok := normalizeMemorySectionStatus(section.Status)
+		if !ok {
+			return nil
+		}
+		normalized = append(normalized, MemoryExecutionSection{Kind: section.Kind, Text: section.Text, Status: status})
+	}
+	return normalized
+}
+
+func appendMemoryTurnExecution(b *strings.Builder, sections []MemoryExecutionSection) map[string][][3]int {
+	spans := make(map[string][][3]int)
+	for _, section := range sections {
+		b.WriteString("\n[")
+		b.WriteString(section.Kind)
+		b.WriteString("]\n")
+		start := b.Len()
+		b.WriteString(section.Text)
+		spans[section.Kind] = append(spans[section.Kind], [3]int{start, b.Len(), memorySectionStatusCode(section.Status)})
+	}
+	return spans
+}
+
 // encodeMemoryRawMeta renders the raw row's meta JSON. Only parent Raw rows
 // carry turn metadata; transcript chunks never call this helper.
 func encodeMemoryRawMeta(turns []memoryRawTurnMeta, reference time.Time, original string) (string, error) {
 	encoded := make([][]any, 0, len(turns))
 	for _, turn := range turns {
 		columns := []any{turn.UserStart, turn.UserEnd, turn.AssistantStart, turn.AssistantEnd, turn.ConversationAt}
+		if execution := turn.Execution; len(execution) > 0 {
+			columns = append(columns, execution)
+		}
 		encoded = append(encoded, columns)
 	}
 	if len(encoded) == 0 {
@@ -89,6 +176,9 @@ func encodeMemoryRawMeta(turns []memoryRawTurnMeta, reference time.Time, origina
 }
 
 // decodeMemoryRawTurns restores the batch from a raw row's content and meta.
+// Every range is validated against the full content and UTF-8 rune
+// boundaries; an invalid optional execution object is ignored without
+// discarding its valid question and answer.
 func decodeMemoryRawTurns(content, meta string) ([]MemoryTurn, memoryConversationClock, error) {
 	if !utf8.ValidString(content) {
 		return nil, memoryConversationClock{}, errors.New("memory raw: content is not valid UTF-8")
@@ -119,13 +209,22 @@ func decodeMemoryRawTurns(content, meta string) ([]MemoryTurn, memoryConversatio
 			return nil, memoryConversationClock{}, errors.New("overlapping raw turn spans")
 		}
 		previousEnd = end
+		if len(columns) == 6 {
+			limit := len(content)
+			if index+1 < len(envelope.Turns) {
+				if next := envelope.Turns[index+1]; len(next) > 0 {
+					limit, _ = memoryOffset(next[0])
+				}
+			}
+			turn.Execution = decodeMemoryTurnExecution(content, columns[5], end, limit)
+		}
 		turns = append(turns, turn)
 	}
 	return turns, memoryConversationClock{at: envelope.Reference, original: envelope.Original, valid: !envelope.Reference.IsZero()}, nil
 }
 
 func decodeMemoryTurn(content string, columns []any, index int) (MemoryTurn, int, int, error) {
-	if len(columns) != 5 {
+	if len(columns) < 5 || len(columns) > 6 {
 		return MemoryTurn{}, 0, 0, fmt.Errorf("memory raw: turn %d has invalid columns", index)
 	}
 	userStart, ok1 := memoryOffset(columns[0])
@@ -179,4 +278,52 @@ func validateMemorySpan(content string, start, end int) error {
 		return errors.New("range is not valid UTF-8")
 	}
 	return nil
+}
+
+func decodeMemoryTurnExecution(content string, raw any, lower, upper int) []MemoryExecutionSection {
+	object, _ := raw.(map[string]any)
+	type span struct {
+		kind       string
+		start, end int
+		status     string
+	}
+	var spans []span
+	for kind, value := range object {
+		ranges, _ := value.([]any)
+		if !validMemorySectionKind(kind) || len(ranges) == 0 {
+			return nil
+		}
+		for _, pair := range ranges {
+			start, end, statusCode, ok := decodeMemoryExecutionSpanValue(pair)
+			status, statusOK := memorySectionStatusFromCode(statusCode)
+			if !ok || !statusOK || start < lower || start >= end || end > upper || validateMemorySpan(content, start, end) != nil {
+				return nil
+			}
+			spans = append(spans, span{kind: kind, start: start, end: end, status: status})
+		}
+	}
+	// Grouping in the sixth column is by kind only; emission order is recovered
+	// from byte offsets. Entries with identical text still occupy distinct spans.
+	sort.SliceStable(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	var sections []MemoryExecutionSection
+	lastEnd := lower
+	for _, s := range spans {
+		if s.start < lastEnd {
+			return nil
+		}
+		sections = append(sections, MemoryExecutionSection{Kind: s.kind, Text: content[s.start:s.end], Status: s.status})
+		lastEnd = s.end
+	}
+	return sections
+}
+
+func decodeMemoryExecutionSpanValue(value any) (int, int, int, bool) {
+	pair, ok := value.([]any)
+	if !ok || len(pair) != 3 {
+		return 0, 0, 0, false
+	}
+	start, a := memoryOffset(pair[0])
+	end, b := memoryOffset(pair[1])
+	statusCode, c := memoryOffset(pair[2])
+	return start, end, statusCode, a && b && c
 }

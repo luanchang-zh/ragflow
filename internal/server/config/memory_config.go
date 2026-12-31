@@ -53,6 +53,9 @@ type MemoryAnswerConfig struct {
 
 // MemoryIngestConfig controls memory writes and extraction. Character limits count UTF-8 runes.
 type MemoryIngestConfig struct {
+	FlushIdleMinutes      int
+	FlushChars            int
+	FlushTurns            int
 	WriteTopics           bool
 	WriteTranscript       bool
 	MaxMemoryIDs          int
@@ -65,6 +68,9 @@ type MemoryIngestConfig struct {
 // DefaultMemoryIngestConfig returns the built-in ingest settings.
 func DefaultMemoryIngestConfig() MemoryIngestConfig {
 	return MemoryIngestConfig{
+		FlushIdleMinutes:      5,
+		FlushChars:            32000,
+		FlushTurns:            5,
 		MaxMemoryIDs:          16,
 		MaxBatchTurns:         200,
 		MaxBatchChars:         768000,
@@ -173,6 +179,9 @@ func (m *MemoryConfig) parseLimits() error {
 		{common.EnvMemoryIngestMaxMemoryIDs, &m.Ingest.MaxMemoryIDs, 1},
 		{common.EnvMemoryIngestMaxBatchTurns, &m.Ingest.MaxBatchTurns, 1},
 		{common.EnvMemoryIngestMaxBatchChars, &m.Ingest.MaxBatchChars, 1},
+		{common.EnvMemoryIngestFlushTurns, &m.Ingest.FlushTurns, 1},
+		{common.EnvMemoryIngestFlushChars, &m.Ingest.FlushChars, 1},
+		{common.EnvMemoryIngestFlushIdleMinutes, &m.Ingest.FlushIdleMinutes, 1},
 		{common.EnvMemoryIngestTranscriptWindowChars, &m.Ingest.TranscriptWindowChars, 1},
 		{common.EnvMemoryIngestEarlierContextChars, &m.Ingest.EarlierContextChars, 0},
 		{common.EnvMemoryConsolidationBatchSize, &m.Consolidation.BatchSize, 1},

@@ -418,9 +418,15 @@ class RAGFlow:
         if res.get("code") != 0:
             raise RAGFlowError(res["message"])
 
-    def add_message(self, memory_id: list[str], agent_id: str, session_id: str, user_input: str, agent_response: str, user_id: str = "") -> str:
-        """Append messages to memories; ``user_id`` is forwarded only for API-key auth (external subject)."""
+    def add_message(self, memory_id: list[str], agent_id: str, session_id: str, user_input: str, agent_response: str, user_id: str = "", aggregated: bool = False) -> str:
+        """Append messages to memories; ``user_id`` is forwarded only for API-key auth (external subject).
+
+        By default the server aggregates turns of the same session into a shared batch.
+        Pass ``aggregated=True`` to write this pre-aggregated batch directly as one raw conversation.
+        """
         payload = {"memory_id": memory_id, "agent_id": agent_id, "session_id": session_id, "user_input": user_input, "agent_response": agent_response, "user_id": user_id}
+        if aggregated:
+            payload["aggregated"] = True
         res = self.post("/messages", payload)
         res = res.json()
         if res.get("code") != 0:

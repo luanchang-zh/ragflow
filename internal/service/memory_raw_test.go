@@ -18,6 +18,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -56,9 +57,9 @@ func TestMemoryRawHandoff(t *testing.T) {
 	svc := NewMemoryMessageService(NewMemoryService(db, store, WithMemoryConfig(config.MemoryConfig{Ingest: cfg})))
 	pub := &recordingTaskPublisher{}
 	svc.taskPublisher = pub
-	msg := MemoryMessage{AgentID: "agent", SessionID: "session", Turns: []MemoryTurn{
-		{UserInput: " 你好🙂\nAgent Response: ", AgentResponse: " \n "},
-		{UserInput: "next", AgentResponse: strings.Repeat("二", 60)},
+	msg := MemoryMessage{AgentID: "agent", SessionID: "session", Aggregated: true, Turns: []MemoryTurn{
+		{UserInput: " 你好🙂\nAgent Response: ", AgentResponse: " \n ", Execution: []MemoryExecutionSection{{"read", "读🙂", "success"}, {"read", "读🙂", "success"}, {"edit", "修改", "failed"}, {"read", "检查", "interrupted"}}},
+		{UserInput: "next", AgentResponse: strings.Repeat("二", 60), Execution: []MemoryExecutionSection{{"", "invalid", "unknown"}}},
 	}}
 	accept := func() AcceptedMemoryTask {
 		res, err := svc.queueSaveToMemoryTask(ctx, []string{"mem-1"}, msg, "same")
@@ -147,7 +148,7 @@ func TestMemoryRawHandoff(t *testing.T) {
 		t.Fatal(tasks, err)
 	}
 	restored, err := svc.memories.readRawMemoryMessage(ctx, "tenant-1", f.MemoryID, f.SourceID)
-	if err != nil || renderTranscript(restored.Turns) != renderTranscript(msg.Turns) {
+	if err != nil || renderTranscript(restored.Turns) != renderTranscript(msg.Turns) || !slices.Equal(restored.Turns[0].Execution, []MemoryExecutionSection{{"read", "读🙂", "success"}, {"read", "读🙂", "success"}, {"edit", "修改", "failed"}, {"read", "检查", "interrupted"}}) || restored.Turns[1].Execution != nil {
 		t.Fatal(restored, err)
 	}
 	store.sources[docs[0].DocumentID]["status"] = false
@@ -271,14 +272,71 @@ func TestMemoryRawEvidenceOffsets(t *testing.T) {
 	}
 }
 
+func TestMemoryRawSectionOrder(t *testing.T) {
+	rendered := renderMemoryRawContent([]MemoryTurn{
+		{UserInput: "问", AgentResponse: "答", Execution: []MemoryExecutionSection{
+			{Kind: "read", Text: "甲🙂", Status: "success"},
+			{Kind: "read", Text: "甲🙂", Status: "success"}, // identical kind, status and text right next to each other
+			{Kind: "edit", Text: "改动", Status: "failed"},
+			{Kind: "read", Text: "确认"}, // omitted status defaults to unknown
+		}},
+		{UserInput: "next", AgentResponse: "ok"},
+	})
+	meta, err := encodeMemoryRawMeta(rendered.Turns, time.Time{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope struct {
+		Turns [][]json.RawMessage `json:"turns"`
+	}
+	if err := json.Unmarshal([]byte(meta), &envelope); err != nil || len(envelope.Turns) != 2 || len(envelope.Turns[0]) != 6 || len(envelope.Turns[1]) != 5 {
+		t.Fatal(meta, err)
+	}
+	var spans map[string][][3]int
+	if err := json.Unmarshal(envelope.Turns[0][5], &spans); err != nil || len(spans) != 2 || len(spans["read"]) != 3 || len(spans["edit"]) != 1 {
+		t.Fatalf("expected unmerged per-record spans, got %s", meta)
+	}
+	if spans["read"][0][2] != 1 || spans["edit"][0][2] != 2 || spans["read"][2][2] != 0 {
+		t.Fatalf("status codes not encoded as [start,end,code]: %s", meta)
+	}
+	first := spans["read"][0]
+	if rendered.Content[first[0]:first[1]] != "甲🙂" || rendered.Content[spans["read"][1][0]:spans["read"][1][1]] != "甲🙂" || strings.Contains(meta, "甲") {
+		t.Fatal(meta, rendered.Content)
+	}
+	wantSections := []MemoryExecutionSection{
+		{Kind: "read", Text: "甲🙂", Status: "success"},
+		{Kind: "read", Text: "甲🙂", Status: "success"},
+		{Kind: "edit", Text: "改动", Status: "failed"},
+		{Kind: "read", Text: "确认", Status: "unknown"},
+	}
+	turns, _, err := decodeMemoryRawTurns(rendered.Content, meta)
+	if err != nil || !slices.Equal(turns[0].Execution, wantSections) || renderMemoryRawContent(turns).Content != rendered.Content {
+		t.Fatalf("round-trip sections = %+v, err=%v", turns, err)
+	}
+	// Status-only difference in stored meta produces different decoded status (and different text hash if text differs).
+	for _, bad := range []string{
+		`{"read":[[2,5]]}`,                    // legacy 2-tuple without status code
+		`{"read":[[2,5,9]]}`,                  // out-of-range status code
+		`{"read":[[2,5,1.5]]}`,                // non-integer status code
+		`{"read":[[2,4,1]],"edit":[[3,5,2]]}`, // overlapping spans
+		`{"read":[[2,3.5,1]]}`,                // non-integer byte offset
+		`{"read":[[2,6,1]]}`,                  // range beyond turn boundary
+	} {
+		turns, _, err := decodeMemoryRawTurns("qa123QB", `{"turns":[[0,1,1,2,"",`+bad+`],[5,6,6,7,""]]}`)
+		if err != nil || turns[0].Execution != nil || turns[1].UserInput != "Q" {
+			t.Fatalf("bad execution %s should be omitted without losing Q&A: %+v err=%v", bad, turns, err)
+		}
+	}
+}
+
 func TestMemoryRawMalformedOffsets(t *testing.T) {
 	for _, meta := range []string{`{"turns":[[1,3,3,4,""]]}`, `{"turns":[[0,3,2,4,""]]}`, `{"turns":[[0,3,3,5,""]]}`} {
 		if _, _, err := decodeMemoryRawTurns("中x", meta); err == nil {
 			t.Fatal(meta)
 		}
 	}
-	turns, _, err := decodeMemoryRawTurns("中x", `{"turns":[[0,3,3,4,""]]}`)
-	if err != nil || turns[0].UserInput != "中" || turns[0].AgentResponse != "x" {
+	turns, _, err := decodeMemoryRawTurns("中x", `{"turns":[[0,3,3,4,"",{"read":[[1,3,1]]}]]}`)
+	if err != nil || turns[0].UserInput != "中" || turns[0].AgentResponse != "x" || turns[0].Execution != nil {
 		t.Fatal(turns, err)
 	}
 }
@@ -289,7 +347,7 @@ func TestMemoryRawLeaseAndExtraction(t *testing.T) {
 	store := &recoveryStore{sources: map[string]map[string]any{}}
 	svc := NewMemoryMessageService(NewMemoryService(db, store))
 	svc.taskPublisher = &recordingTaskPublisher{}
-	msg := MemoryMessage{AgentID: "a", SessionID: "s", UserInput: "A green notebook.", AgentResponse: "Saved."}
+	msg := MemoryMessage{AgentID: "a", SessionID: "s", Aggregated: true, UserInput: "A green notebook.", AgentResponse: "Saved."}
 	res, err := svc.queueSaveToMemoryTask(ctx, []string{"mem-1"}, msg, "key")
 	if err != nil || len(res.Tasks) != 1 {
 		t.Fatal(res, err)
@@ -352,7 +410,7 @@ func TestMemoryRawBatchFallbackTime(t *testing.T) {
 	svc := NewMemoryMessageService(NewMemoryService(db, store))
 	svc.taskPublisher = &recordingTaskPublisher{}
 	const original = "2026-03-01T23:30:00-08:00"
-	msg := MemoryMessage{AgentID: "a", SessionID: "s", Turns: []MemoryTurn{{UserInput: "tomorrow", AgentResponse: "ok"}}}
+	msg := MemoryMessage{AgentID: "a", SessionID: "s", Aggregated: true, Turns: []MemoryTurn{{UserInput: "tomorrow", AgentResponse: "ok"}}}
 	submit := func(key, at string) *QueueSaveResult {
 		t.Helper()
 		local, offset, err := NormalizeConversationAt(at)

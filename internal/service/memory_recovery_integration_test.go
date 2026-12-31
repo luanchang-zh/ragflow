@@ -23,11 +23,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -53,7 +53,8 @@ import (
 
 // Use independent connections and the real row lock. The DSN provides
 // credentials only. All tables belong to a unique disposable database.
-func TestMemoryRecoveryMySQL(t *testing.T) {
+func aggDisposableMySQL(t *testing.T) *gorm.DB {
+	t.Helper()
 	dsn := os.Getenv("RAGFLOW_TEST_MYSQL_DSN")
 	if dsn == "" {
 		t.Skip("requires RAGFLOW_TEST_MYSQL_DSN")
@@ -86,7 +87,11 @@ func TestMemoryRecoveryMySQL(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	db := open(name)
+	return open(name)
+}
+
+func TestMemoryRecoveryMySQL(t *testing.T) {
+	db := aggDisposableMySQL(t)
 	if err := db.AutoMigrate(&entity.Memory{}, &entity.Task{}, &entity.MemoryTask{}, &entity.MemoryConsolidation{}); err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +439,7 @@ func TestMemoryRecoveryElasticsearchWriteEntryPoints(t *testing.T) {
 			worker := NewMemoryMessageService(svc)
 			pub := &recordingTaskPublisher{}
 			worker.taskPublisher = pub
-			msg := MemoryMessage{AgentID: "agent", UserInput: "One raw source."}
+			msg := MemoryMessage{AgentID: "agent", UserInput: "One raw source.", Aggregated: true}
 			if entry == "agent" {
 				ok, detail, err := svc.saveAgentMessage(auth, []string{entry}, msg)
 				if !ok || err != nil {
@@ -473,10 +478,29 @@ func TestMemoryRecoveryElasticsearchWriteEntryPoints(t *testing.T) {
 func rawEngineTestDB(t *testing.T, tenant string) *gorm.DB {
 	setupMemoryMessageTestDB(t)
 	db := dao.DB
+	seedMemoryEmbedding(t, db, tenant)
+	return db
+}
+
+func seedMemoryEmbedding(t *testing.T, db *gorm.DB, tenant string) {
+	t.Helper()
 	t.Setenv("ALLOW_ANY_HOST", "1")
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8]}],"model":"recovery-embedding","usage":{"prompt_tokens":1,"total_tokens":1}}`)
+		var request struct{ Input any }
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			return
+		}
+		size := 1
+		if inputs, ok := request.Input.([]any); ok {
+			size = len(inputs)
+		}
+		data := make([]map[string]any, size)
+		for i := range data {
+			data[i] = map[string]any{"object": "embedding", "index": i, "embedding": []float64{.1, .2, .3, .4, .5, .6, .7, .8}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data, "model": "recovery-embedding", "usage": map[string]int{"prompt_tokens": 1, "total_tokens": 1}})
 	}))
 	t.Cleanup(provider.Close)
 	extra, err := json.Marshal(map[string]string{"base_url": provider.URL})
@@ -492,7 +516,29 @@ func rawEngineTestDB(t *testing.T, tenant string) *gorm.DB {
 			t.Fatal(err)
 		}
 	}
-	return db
+}
+
+func memoryTestEngine(t *testing.T, ctx context.Context, name string) engine.DocEngine {
+	t.Helper()
+	var store engine.DocEngine
+	var err error
+	if name == "es" {
+		if os.Getenv("ES_TEST") != "1" {
+			t.Skip("ES_TEST required")
+		}
+		store, err = elasticsearch.NewEngine(ctx, config.ElasticsearchConfig{Hosts: os.Getenv("ES_HOST"), Username: os.Getenv("ES_USERNAME"), Password: os.Getenv("ES_PASSWORD")})
+	} else {
+		uri := os.Getenv("RAGFLOW_INFINITY_URI")
+		if uri == "" {
+			t.Skip("RAGFLOW_INFINITY_URI required")
+		}
+		store, err = infinity.NewEngine(ctx, config.InfinityConfig{URI: uri, DBName: "default_db"})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	return store
 }
 
 func TestMemoryRawEngine(t *testing.T) {
@@ -500,24 +546,8 @@ func TestMemoryRawEngine(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 			defer cancel()
-			var store engine.DocEngine
-			var err error
-			if name == "es" {
-				if os.Getenv("ES_TEST") != "1" {
-					t.Skip("ES_TEST required")
-				}
-				store, err = elasticsearch.NewEngine(ctx, config.ElasticsearchConfig{Hosts: os.Getenv("ES_HOST"), Username: os.Getenv("ES_USERNAME"), Password: os.Getenv("ES_PASSWORD")})
-			} else {
-				uri := os.Getenv("RAGFLOW_INFINITY_URI")
-				if uri == "" {
-					t.Skip("RAGFLOW_INFINITY_URI required")
-				}
-				store, err = infinity.NewEngine(ctx, config.InfinityConfig{URI: uri, DBName: "default_db"})
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer store.Close()
+			store := memoryTestEngine(t, ctx, name)
+
 			tenant := fmt.Sprintf("rawtest%d", time.Now().UnixNano())
 			index := MemoryIndexName(tenant)
 			const id = "rawtest"
@@ -539,8 +569,12 @@ func TestMemoryRawEngine(t *testing.T) {
 			svc := NewMemoryMessageService(NewMemoryService(db, store))
 			svc.taskPublisher = &recordingTaskPublisher{}
 			msg := MemoryMessage{AgentID: "agent", UserID: "user", SessionID: "s"}
+			var sections []MemoryExecutionSection
+			for range 7 {
+				sections = append(sections, MemoryExecutionSection{Kind: "read", Text: "中文🙂", Status: "success"}, MemoryExecutionSection{Kind: "read", Text: "中文🙂", Status: "success"}, MemoryExecutionSection{Kind: "test", Text: "ok", Status: "failed"})
+			}
 			for i := 0; i < 200; i++ {
-				msg.Turns = append(msg.Turns, MemoryTurn{UserInput: "中文🙂", AgentResponse: fmt.Sprintf("reply %d", i)})
+				msg.Turns = append(msg.Turns, MemoryTurn{UserInput: "中文🙂", AgentResponse: "reply", Execution: sections})
 			}
 			projection, r := newMemoryTaskPair("raw", id, 1001, memoryNow())
 			r.Kind, r.State = entity.MemoryTaskKindRaw, entity.MemoryTaskStatePreparing
@@ -582,7 +616,10 @@ func TestMemoryRawEngine(t *testing.T) {
 				}
 			}
 			restored, err := svc.memories.readRawMemoryMessage(ctx, tenant, id, 1001)
-			if err != nil || len(restored.Turns) != 200 || restored.Turns[199] != msg.Turns[199] {
+			if err != nil || len(restored.Turns) != 200 ||
+				restored.Turns[199].UserInput != msg.Turns[199].UserInput ||
+				restored.Turns[199].AgentResponse != msg.Turns[199].AgentResponse ||
+				!slices.Equal(restored.Turns[199].Execution, sections) {
 				t.Fatal(len(restored.Turns), err)
 			}
 			deadline := time.Now().Add(12 * time.Second)

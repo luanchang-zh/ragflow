@@ -6317,9 +6317,11 @@ Failure
 
 **POST** `/api/v1/messages`
 
-Submit one turn or an ordered batch. Each authorized target receives an independent raw write task. HTTP 202 confirms durable acceptance. Search results may still be empty. Poll `GET /api/v1/memories/{memory_id}/status` for readiness.
+Submit one turn or an ordered batch. By default the server aggregates turns on the server per `(memory_id, user_id, agent_id, session_id)` group into a shared raw write batch (see `aggregated` below). HTTP 202 confirms durable acceptance. Search results may still be empty, and content held in a `collecting` batch stays only in the task input (not in the search index) until the batch closes and a worker writes it to the engine. Poll `GET /api/v1/memories/{memory_id}/status` for readiness.
 
-The optional `Idempotency-Key` header is scoped to the authenticated tenant, caller and target memory. Repeating the same input returns the original raw task and current state while the task is retained. Changing the input returns HTTP 409. Without a key, each submission starts a new batch. Targets commit independently. On partial failure, inspect the error message and `data.tasks` for accepted targets. Retry with the same key.
+When server aggregation is active, a batch closes after a request is appended and the whole batch reaches `RAGFLOW_MEMORY_INGEST_FLUSH_TURNS` turns or `RAGFLOW_MEMORY_INGEST_FLUSH_CHARS` rendered Unicode characters, or when no new turn arrives for `RAGFLOW_MEMORY_INGEST_FLUSH_IDLE_MINUTES` minutes. Requests are appended and sealed whole: a single request is never split across batches, and a merged batch may exceed the per-request turn or character caps. The request that triggers a turn or character threshold close can still receive HTTP 202 with `"state": "collecting"` and the shared `task_id` because sealing and engine writes run asynchronously after the transaction commits. Setting `RAGFLOW_MEMORY_INGEST_FLUSH_TURNS=1` or passing `"aggregated": true` writes each request directly to its own raw batch (`"state": "preparing"`), without joining or closing any open collecting batch.
+
+The optional `Idempotency-Key` header is scoped to the authenticated tenant, caller and target memory (and target memory ID). Repeating the same input with the same key reuses the original raw task without appending duplicate turns or extending its idle deadline, while the task is retained and, across batches within 24 hours, via a best-effort cache in Kvrocks. That cache stores only the task locator and request digest, never message bodies. Changing the input with the same key returns HTTP 409. If Kvrocks is unavailable, the server falls back to deduplicating within the currently appendable collecting batch; cross-batch deduplication remains best-effort. Without a key, submissions are appended normally and are not deduplicated by content similarity. Targets commit independently. On partial failure, inspect the error message and `data.tasks` for accepted targets. Retry with the same key.
 
 #### Request
 
@@ -6337,6 +6339,7 @@ The optional `Idempotency-Key` header is scoped to the authenticated tenant, cal
   - `"agent_response"`: `string`
   - `"conversation_at"`: `string`
   - `"messages"`: `list[object]`
+  - `"aggregated"`: `boolean`
 
 ##### Request example
 
@@ -6389,6 +6392,22 @@ curl --location 'http://{address}/api/v1/messages' \
 
   Submit a nonempty array to process several turns together. Each turn has `user_input`, `agent_response`, and an optional `conversation_at`. Every turn needs text in at least one of its two text fields. A batch takes its text from the array. Extraction uses the newest timed turn by actual instant as its observation time and falls back to the top-level timestamp when the turns have no timestamps.
 
+- `messages[].execution`: `list[object]`, *Optional*
+
+  Attach sanitized execution records to an individual turn. Use a one-element `messages` array for a single turn. Each record requires a nonempty `kind` and `text`. The optional `status` accepts `success`, `failed`, `interrupted`, or `unknown` (default). The raw message preserves order and duplicates. Changing a stored record changes the idempotency digest.
+
+  ```json
+  {"user_input":"Check the settings","agent_response":"Checked.","execution":[{"kind":"read","text":"Read config.yaml","status":"success"}]}
+  ```
+
+  Omitted, null, or empty arrays carry no records. A kind with surrounding whitespace, brackets, or line breaks, an empty kind or text, or an invalid status discards the execution array for that turn only. Incompatible JSON types cause a request error. Execution cannot replace the question and response. Public message responses do not expose the internal byte offsets.
+
+- `aggregated`: `boolean`, *Optional*
+
+  Defaults to `false`. `false` lets the server aggregate this request into an open collecting batch for the same `(memory_id, user_id, agent_id, session_id)` group (or starts one). `true` declares that the caller already aggregated the conversation and wants it written immediately as one raw conversation without server aggregation.
+
+  Ordering differs between the two paths: direct writes (`"aggregated": true` or `RAGFLOW_MEMORY_INGEST_FLUSH_TURNS=1`) **preserve the submitted turn order** inside the request and never touch collecting batches, whereas server-aggregated batches **stably sort turns by their resolved actual conversation timestamp when sealed** (ties keep arrival order). Per-turn timestamps inside `messages` are preserved; a turn's timestamp falls back to the request's top-level timestamp and then to the acceptance time, and RFC 3339 offsets compare by actual instant across timezones.
+
 #### Deployment settings
 
 The server reads Memory settings from environment variables at startup. Character limits count Unicode code points (Go runes).
@@ -6405,7 +6424,10 @@ Each extraction request carries the original RFC 3339 timestamps of the turns wh
 | --- | --- | --- |
 | `RAGFLOW_MEMORY_INGEST_MAX_MEMORY_IDS` | `16` | Maximum distinct target memories per request |
 | `RAGFLOW_MEMORY_INGEST_MAX_BATCH_TURNS` | `200` | Maximum turns per request, including one for a single turn |
-| `RAGFLOW_MEMORY_INGEST_MAX_BATCH_CHARS` | `768000` | Maximum total length of the turns' `user_input` and `agent_response` |
+| `RAGFLOW_MEMORY_INGEST_MAX_BATCH_CHARS` | `768000` | Total length of `user_input` and `agent_response` across turns, plus each submitted record’s `kind`, `text`, and four delimiter characters before validation |
+| `RAGFLOW_MEMORY_INGEST_FLUSH_TURNS` | `5` | Close a server-aggregated batch after appending a request when total turns reach this value. Must be a positive integer; `1` disables server aggregation and writes each request directly. |
+| `RAGFLOW_MEMORY_INGEST_FLUSH_CHARS` | `32000` | Soft close threshold on rendered Unicode code points of the batch's raw content (including labels, line breaks, and execution blocks). Checked after appending the whole request; requests are never split. Must be a positive integer. |
+| `RAGFLOW_MEMORY_INGEST_FLUSH_IDLE_MINUTES` | `5` | Close a collecting batch when idle for this many minutes. Only new content appended to the batch extends this deadline (deduplicated retries do not). Must be a positive integer. |
 | `RAGFLOW_MEMORY_ANSWER_MAX_CONTEXT_TOKENS` | `16384` | Answer context budget in tokens (minimum 8) |
 | `RAGFLOW_MEMORY_INGEST_TRANSCRIPT_WINDOW_CHARS` | `3000` | Transcript chunk budget frozen at acceptance. Applies to raw-only memories when transcript writes are enabled. |
 | `RAGFLOW_MEMORY_INGEST_EARLIER_CONTEXT_CHARS` | `6000` | Size limit for prior conversation context. `0` disables the lookup. |
@@ -6436,6 +6458,8 @@ Success
     "data": {"tasks": [{"memory_id": "m01", "task_id": "69302f91c79f4c4bb950b888d02df325", "state": "preparing"}]}
 }
 ```
+
+With default server aggregation, `state` is usually `collecting` and multiple turns submitted to the same session share one `task_id` until the batch closes and starts processing (`preparing`). A request that reaches `RAGFLOW_MEMORY_INGEST_FLUSH_TURNS` or `RAGFLOW_MEMORY_INGEST_FLUSH_CHARS` can also still return `collecting` because sealing runs asynchronously after acceptance. Direct writes (`"aggregated": true` or `RAGFLOW_MEMORY_INGEST_FLUSH_TURNS=1`) return `preparing` for their own task.
 
 Failure
 
@@ -6872,7 +6896,7 @@ With `task_id`, `GET /api/v1/memories/{memory_id}/status?task_id=69302f91c79f4c4
 ```
 
 - `task_id` and `source_id`: the raw task ID and its raw message ID (integer `number`, matching other message/task payloads).
-- `raw` / `extract`: stored task states (`preparing`, `pending`, `extracted`, `stored`, `completed`, `failed`). `extract` is present only when the extraction task row exists.
+- `raw` / `extract`: stored task states (`collecting`, `preparing`, `pending`, `extracted`, `stored`, `completed`, `failed`). `raw` stays `collecting` while a server-aggregated batch is still gathering turns; `extract` is present only when the extraction task row exists.
 - `state`: `failed` if either task failed; otherwise `completed` only when `raw` is `completed` and no extract row exists or `extract` is `completed`; otherwise `processing` (including `stored` and retry waits). Derived from task rows, not current memory type config.
 - `error`: only present when `state` is `failed`, a generic stage message without task input or backend errors.
 
@@ -6895,7 +6919,7 @@ Memory access is checked the same as the whole-memory endpoint. Empty, unknown, 
 ```
 
 - `rows`: `object`. Live row counts include enabled, unforgotten parent `raw` rows, extracted `facts`, the `transcript` channel, the `topics` channel, and merged `observations`.
-- `tasks.outstanding` counts unfinished extraction and consolidation tasks, including raw writes in progress and retries.
+- `tasks.outstanding` counts unfinished raw, extraction and consolidation tasks, including server-aggregated batches still in `collecting`, raw writes in progress and retries.
 - `consolidation.status` is one of `idle`, `pending`, `running`, `waiting`, `failed` or `exhausted`. Use `POST /api/v1/memories/{memory_id}/consolidate` to restart an exhausted pass. Use `POST /api/v1/memories/{memory_id}/consolidation/reset` to retry the isolated rows counted by `failed_rows`.
 - `settled` is true when no tasks are outstanding, consolidation is idle, and either derived output exists (excluding raw, transcript, and topic rows) or a task has completed for the configured mode (raw write for raw-only memories, extraction otherwise) (even if all completed source `raw` messages were later forgotten or disabled). A raw-only memory or a successful extraction with zero facts can settle. Check `rows.facts` for fact availability. An unused memory or a memory with only failed writes remains unsettled. Isolated rows alone do not prevent readiness. If required counters or state cannot be read, the endpoint returns an error.
 

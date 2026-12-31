@@ -28,7 +28,10 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+var rawTaskStates = []entity.MemoryTaskState{entity.MemoryTaskStateCollecting, entity.MemoryTaskStatePreparing}
+
 var activeMemoryTaskStates = []entity.MemoryTaskState{
+	entity.MemoryTaskStateCollecting,
 	entity.MemoryTaskStatePreparing,
 	entity.MemoryTaskStatePending,
 	entity.MemoryTaskStateExtracted,
@@ -70,6 +73,13 @@ func (d *MemoryTaskDAO) WithMemoryLock(ctx context.Context, db *gorm.DB, memoryI
 		return errors.New("memory task: database and memory id are required")
 	}
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// SQLite has no FOR UPDATE. Start a write transaction before reading
+		// the current batch, including when no task exists yet.
+		if tx.Dialector.Name() == "sqlite" {
+			if err := tx.Exec("UPDATE memory SET id = id WHERE id = ?", memoryID).Error; err != nil {
+				return err
+			}
+		}
 		var memory entity.Memory
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "tenant_id", "memory_type").Where("id = ?", memoryID).Take(&memory).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -142,8 +152,8 @@ func (d *MemoryTaskDAO) HasUnfinishedSourceTask(ctx context.Context, db *gorm.DB
 		return false, errors.New("memory task: memory id and positive source id are required")
 	}
 	return memoryTaskExists(db.WithContext(ctx),
-		"memory_id = ? AND source_id = ? AND ((kind = ? AND state = ?) OR (kind = ? AND state IN ?))",
-		memoryID, sourceID, entity.MemoryTaskKindRaw, entity.MemoryTaskStatePreparing,
+		"memory_id = ? AND source_id = ? AND ((kind = ? AND state IN ?) OR (kind = ? AND state IN ?))",
+		memoryID, sourceID, entity.MemoryTaskKindRaw, rawTaskStates,
 		entity.MemoryTaskKindExtract, []entity.MemoryTaskState{entity.MemoryTaskStatePending, entity.MemoryTaskStateExtracted, entity.MemoryTaskStateStored})
 }
 
@@ -269,6 +279,35 @@ func (d *MemoryTaskDAO) RenewLease(ctx context.Context, db *gorm.DB, taskID, own
 func (d *MemoryTaskDAO) PersistExtraction(ctx context.Context, db *gorm.DB, taskID, owner string, clock func() time.Time, extraction entity.JSONSlice) (bool, error) {
 	return d.saveOwnedCheckpoint(ctx, db, taskID, owner, clock, entity.MemoryTaskStatePending, entity.MemoryTaskStateExtracted,
 		map[string]any{"extraction": extraction, "last_error": ""})
+}
+
+// SaveRawPlan freezes the batch without releasing its worker lease.
+func (d *MemoryTaskDAO) SaveRawPlan(ctx context.Context, db *gorm.DB, taskID, owner string, clock func() time.Time, input entity.JSONMap) (bool, error) {
+	return d.saveOwnedCheckpoint(ctx, db, taskID, owner, clock, entity.MemoryTaskStateCollecting, entity.MemoryTaskStatePreparing, map[string]any{"input": input})
+}
+
+func openRawBatches(tx *gorm.DB, memoryID string, now time.Time) *gorm.DB {
+	return tx.Model(&entity.MemoryTask{}).Where("memory_id = ? AND kind = ? AND state = ? AND attempt_count = 0 AND next_retry_at > ?",
+		memoryID, entity.MemoryTaskKindRaw, entity.MemoryTaskStateCollecting, now)
+}
+
+// OpenRawBatches runs under the memory lock. The session identity lives in input.
+func (d *MemoryTaskDAO) OpenRawBatches(tx *gorm.DB, memoryID string, now time.Time) ([]entity.MemoryTask, error) {
+	var tasks []entity.MemoryTask
+	query := openRawBatches(tx, memoryID, now)
+	if tx.Dialector.Name() != "sqlite" {
+		query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	err := query.Select("task_id", "memory_id", "kind", "state", "source_id", "input", "next_retry_at").
+		Order("create_time ASC, task_id ASC").Find(&tasks).Error
+	return tasks, err
+}
+
+// AppendRawBatch rechecks eligibility against a concurrent claim or timeout.
+func (d *MemoryTaskDAO) AppendRawBatch(tx *gorm.DB, task *entity.MemoryTask, now, deadline time.Time) (bool, error) {
+	result := openRawBatches(tx, task.MemoryID, now).Where("task_id = ?", task.TaskID).
+		Updates(map[string]any{"input": task.Input, "next_retry_at": deadline})
+	return result.RowsAffected == 1, result.Error
 }
 
 // MarkStored advances a leased task after its extracted rows are stored.
@@ -412,7 +451,11 @@ func (d *MemoryTaskDAO) Complete(ctx context.Context, db *gorm.DB, task *entity.
 		from = entity.MemoryTaskStatePending
 	case entity.MemoryTaskKindRaw:
 		from = entity.MemoryTaskStatePreparing
-		updates["input"] = entity.JSONMap{"request_hash": task.Input["request_hash"]}
+		retained := entity.JSONMap{}
+		if hash, ok := task.Input["request_hash"].(string); ok && hash != "" {
+			retained["request_hash"] = hash
+		}
+		updates["input"] = retained
 	case entity.MemoryTaskKindExtract:
 	default:
 		return false, errors.New("memory task: unknown kind " + task.Kind)
@@ -433,8 +476,8 @@ func (d *MemoryTaskDAO) Complete(ctx context.Context, db *gorm.DB, task *entity.
 
 // Only raw writes prepare sources. Count and schedule the same task states.
 func runnableMemoryTasks(db *gorm.DB) *gorm.DB {
-	return db.Where("(kind = ? AND state = ?) OR (kind = ? AND state IN ?) OR (kind = ? AND state = ?)",
-		entity.MemoryTaskKindRaw, entity.MemoryTaskStatePreparing,
+	return db.Where("(kind = ? AND state IN ?) OR (kind = ? AND state IN ?) OR (kind = ? AND state = ?)",
+		entity.MemoryTaskKindRaw, rawTaskStates,
 		entity.MemoryTaskKindExtract, []entity.MemoryTaskState{
 			entity.MemoryTaskStatePending, entity.MemoryTaskStateExtracted, entity.MemoryTaskStateStored,
 		},
@@ -493,7 +536,7 @@ func (d *MemoryTaskDAO) DeleteByMemoryID(ctx context.Context, db *gorm.DB, memor
 func isRunnableMemoryTaskState(kind string, state entity.MemoryTaskState) bool {
 	switch kind {
 	case entity.MemoryTaskKindRaw:
-		return state == entity.MemoryTaskStatePreparing
+		return state == entity.MemoryTaskStateCollecting || state == entity.MemoryTaskStatePreparing
 	case entity.MemoryTaskKindExtract:
 		return state == entity.MemoryTaskStatePending ||
 			state == entity.MemoryTaskStateExtracted ||

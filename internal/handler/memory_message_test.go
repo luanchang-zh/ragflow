@@ -374,7 +374,7 @@ func TestAddMessageIngestLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := config.DefaultMemoryIngestConfig()
-	cfg.MaxMemoryIDs, cfg.MaxBatchTurns, cfg.MaxBatchChars = 1, 2, 4
+	cfg.MaxMemoryIDs, cfg.MaxBatchTurns, cfg.MaxBatchChars = 1, 2, 8
 	h := NewMemoryHandler(service.NewMemoryService(db, nil, service.WithMemoryConfig(config.MemoryConfig{Ingest: cfg})))
 	router := gin.New()
 	router.POST("/api/v1/messages", h.AddMessage)
@@ -388,10 +388,14 @@ func TestAddMessageIngestLimits(t *testing.T) {
 	}{
 		{"too many distinct IDs", `"memory_id":["a, a","b"],"user_input":"问","agent_response":"答"`, common.CodeArgumentError, "max_memory_ids"},
 		{"too many turns", `"memory_id":"a","messages":[{"user_input":"问"},{"user_input":"问"},{"user_input":"问"}]`, common.CodeArgumentError, "max_batch_turns"},
-		{"too many runes in the batch", `"memory_id":"a","messages":[{"user_input":"问问","agent_response":"🙂"},{"user_input":"问","agent_response":"答"}]`, common.CodeArgumentError, "max_batch_chars"},
-		{"too many runes in a single turn", `"memory_id":"a","user_input":"问🙂问","agent_response":"答答"`, common.CodeArgumentError, "max_batch_chars"},
-		{"at the caps with repeated IDs", `"memory_id":["a, a"," a "],"messages":[{"user_input":"问🙂"},{"agent_response":"答答"}]`, common.CodeSuccess, "All add to task."},
-		{"single turn at the rune cap", `"memory_id":"a","user_input":"问🙂","agent_response":"答答"`, common.CodeSuccess, "All add to task."},
+		{"too many runes in the batch", `"memory_id":"a","messages":[{"user_input":"问问问问问问","agent_response":"🙂"},{"user_input":"问","agent_response":"答"}]`, common.CodeArgumentError, "max_batch_chars"},
+		{"too many runes in a single turn", `"memory_id":"a","user_input":"问🙂问问问问问","agent_response":"答答"`, common.CodeArgumentError, "max_batch_chars"},
+		{"execution over cap", `"memory_id":"a","messages":[{"user_input":"问"},{"agent_response":"答","execution":[{"kind":"查","text":"🙂🙂"}]}]`, common.CodeArgumentError, "max_batch_chars"},
+		{"execution only", `"memory_id":"a","messages":[{"execution":[{"kind":"查","text":"🙂"}]}]`, common.CodeArgumentError, "messages[0] is empty"},
+		{"invalid execution type", `"memory_id":"a","messages":[{"user_input":"问","execution":{}}]`, common.CodeArgumentError, "execution"},
+		{"execution at cap", `"memory_id":"a","aggregated":true,"messages":[{"user_input":"问"},{"agent_response":"答","execution":[{"kind":"查","text":"🙂"}]}]`, common.CodeSuccess, "All add to task."},
+		{"at the caps with repeated IDs", `"memory_id":["a, a"," a "],"aggregated":true,"messages":[{"user_input":"问🙂问🙂"},{"agent_response":"答答答答"}]`, common.CodeSuccess, "All add to task."},
+		{"single turn at the rune cap", `"memory_id":"a","aggregated":true,"user_input":"问🙂问🙂","agent_response":"答答答答"`, common.CodeSuccess, "All add to task."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := `{"agent_id":"agent-1","session_id":"session-1",` + tc.body + "}"

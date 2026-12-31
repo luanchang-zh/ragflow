@@ -129,7 +129,8 @@ def populated_memory(client, memory_factory):
         payload = dict(
             memory_id=[memory.id], agent_id=f"{namespace}-agent-{i % 2}", session_id=f"{namespace}-session-{i}", user_id=f"{namespace}-user-{i % 2}", user_input=question, agent_response=answer
         )
-        assert client.add_message(**payload) == "All add to task."
+        # These rows must each persist as an independent Raw within wait_until's timeout.
+        assert client.add_message(**payload, aggregated=True) == "All add to task."
         result = wait_until(memory.list_memory_messages, lambda value: value["messages"]["total_count"] == i + 1)
         matches = [row for row in result["messages"]["message_list"] if row["session_id"] == payload["session_id"]]
         assert len(matches) == 1, result

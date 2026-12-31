@@ -54,7 +54,10 @@ func TestParseMemoryConfigDefaults(t *testing.T) {
 		t.Fatalf("answer context cap = %d, want 16384", got)
 	}
 	wantIngest := MemoryIngestConfig{
-		MaxMemoryIDs: 16, MaxBatchTurns: 200, MaxBatchChars: 768000,
+		FlushIdleMinutes: 5,
+		FlushChars:       32000,
+		FlushTurns:       5,
+		MaxMemoryIDs:     16, MaxBatchTurns: 200, MaxBatchChars: 768000,
 		TranscriptWindowChars: 3000, EarlierContextChars: 6000,
 	}
 	if got := cfg.GetMemoryConfig().Ingest; got != wantIngest {
@@ -106,10 +109,16 @@ func TestParseMemoryIngestConfigEnv(t *testing.T) {
 	t.Setenv(common.EnvMemoryIngestMaxMemoryIDs, "2")
 	t.Setenv(common.EnvMemoryIngestMaxBatchTurns, "20")
 	t.Setenv(common.EnvMemoryIngestMaxBatchChars, "800")
+	t.Setenv(common.EnvMemoryIngestFlushTurns, "3")
+	t.Setenv(common.EnvMemoryIngestFlushChars, "500")
+	t.Setenv(common.EnvMemoryIngestFlushIdleMinutes, "2")
 	t.Setenv(common.EnvMemoryIngestTranscriptWindowChars, "1500")
 	t.Setenv(common.EnvMemoryIngestEarlierContextChars, "400")
 	want := MemoryIngestConfig{
-		MaxMemoryIDs: 2, MaxBatchTurns: 20, MaxBatchChars: 800, TranscriptWindowChars: 1500, EarlierContextChars: 400,
+		FlushIdleMinutes: 2,
+		FlushChars:       500,
+		FlushTurns:       3,
+		MaxMemoryIDs:     2, MaxBatchTurns: 20, MaxBatchChars: 800, TranscriptWindowChars: 1500, EarlierContextChars: 400,
 	}
 	if err := cfg.ParseMemoryConfig(); err != nil || cfg.GetMemoryConfig().Ingest != want {
 		t.Fatalf("env ingest config = %+v, err = %v", cfg.GetMemoryConfig().Ingest, err)
@@ -202,6 +211,9 @@ func TestParseMemoryRejectsInvalidEnv(t *testing.T) {
 		{common.EnvMemoryIngestMaxBatchTurns, "2.5"},
 		{common.EnvMemoryIngestMaxBatchChars, "0"},
 		{common.EnvMemoryIngestMaxBatchChars, "99999999999999999999"},
+		{common.EnvMemoryIngestFlushTurns, "0"},
+		{common.EnvMemoryIngestFlushChars, "0"},
+		{common.EnvMemoryIngestFlushIdleMinutes, "0"},
 		{common.EnvMemoryIngestTranscriptWindowChars, "0"},
 		{common.EnvMemoryIngestTranscriptWindowChars, "-1"},
 		{common.EnvMemoryIngestTranscriptWindowChars, "many"},

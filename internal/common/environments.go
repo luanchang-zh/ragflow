@@ -656,7 +656,10 @@ const (
 	EnvMemoryIngestMaxBatchTurns = "RAGFLOW_MEMORY_INGEST_MAX_BATCH_TURNS"
 	// EnvMemoryIngestMaxBatchChars caps the combined length of user inputs and agent
 	// responses per request. Defaults to 768000 Unicode code points.
-	EnvMemoryIngestMaxBatchChars = "RAGFLOW_MEMORY_INGEST_MAX_BATCH_CHARS"
+	EnvMemoryIngestMaxBatchChars    = "RAGFLOW_MEMORY_INGEST_MAX_BATCH_CHARS"
+	EnvMemoryIngestFlushTurns       = "RAGFLOW_MEMORY_INGEST_FLUSH_TURNS"
+	EnvMemoryIngestFlushChars       = "RAGFLOW_MEMORY_INGEST_FLUSH_CHARS"
+	EnvMemoryIngestFlushIdleMinutes = "RAGFLOW_MEMORY_INGEST_FLUSH_IDLE_MINUTES"
 	// EnvMemoryIngestTranscriptWindowChars limits each transcript chunk to 3000
 	// Unicode code points by default.
 	EnvMemoryIngestTranscriptWindowChars = "RAGFLOW_MEMORY_INGEST_TRANSCRIPT_WINDOW_CHARS"

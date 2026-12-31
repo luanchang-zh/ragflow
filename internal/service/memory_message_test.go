@@ -731,6 +731,7 @@ func TestSaveAgentMessageChecksMemoryAccess(t *testing.T) {
 		SessionID:     "session-1",
 		UserInput:     "hi",
 		AgentResponse: "hello",
+		Aggregated:    true,
 	}
 
 	res, detail, err := svc.AddMessage(t.Context(), []string{"mem-owned"}, msg, "")

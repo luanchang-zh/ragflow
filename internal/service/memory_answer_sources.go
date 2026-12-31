@@ -73,7 +73,22 @@ func (s *MemoryService) memoryAnswerSnippetLookup(ctx context.Context, memory *e
 		if !validity.matches(row) {
 			return ""
 		}
+		// Facts computes evidence offsets on RenderMemoryTranscript without
+		// execution sections. Once raw content carries execution blocks, slice
+		// the matching dialogue-only transcript instead of shifted raw bytes.
 		content := memoryStringParam(row["content"])
+		if turns, _, err := decodeMemoryRawTurns(content, memoryRawMetaString(row["meta"])); err == nil {
+			hasExecution := false
+			for _, turn := range turns {
+				if len(turn.Execution) > 0 {
+					hasExecution = true
+					break
+				}
+			}
+			if hasExecution {
+				content = renderTranscript(turns)
+			}
+		}
 		rawContent[id] = content
 		return content
 	}

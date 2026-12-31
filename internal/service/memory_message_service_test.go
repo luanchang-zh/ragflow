@@ -393,7 +393,7 @@ func TestQueueSaveToMemoryTaskTranscriptSetting(t *testing.T) {
 			cfg.TranscriptWindowChars = 16
 			svc := NewMemoryMessageService(NewMemoryService(db, nil, WithMemoryConfig(config.MemoryConfig{Ingest: cfg})))
 			svc.taskPublisher = &recordingTaskPublisher{}
-			msg := MemoryMessage{AgentID: "agent-1", SessionID: "s", UserInput: strings.Repeat("字", 30), AgentResponse: "好"}
+			msg := MemoryMessage{AgentID: "agent-1", SessionID: "s", Aggregated: true, UserInput: strings.Repeat("字", 30), AgentResponse: "好"}
 			res, err := svc.queueSaveToMemoryTask(t.Context(), []string{"mem-1"}, msg, "")
 			if err != nil || len(res.Failed) > 0 || len(res.NotFound) > 0 {
 				t.Fatalf("queueSaveToMemoryTask = %+v, %v", res, err)

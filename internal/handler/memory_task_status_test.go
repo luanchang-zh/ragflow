@@ -19,6 +19,7 @@ package handler
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -118,6 +119,7 @@ func setupMemorySourceHTTP(t *testing.T) (*gin.Engine, *gorm.DB, *memorySourceHT
 		c.Request = c.Request.WithContext(permission.WithIdentity(c.Request.Context(), userID, tenantID))
 		c.Next()
 	})
+	router.POST("/api/v1/messages", h.AddMessage)
 	router.PUT("/api/v1/messages/:memory_message", h.UpdateMessage)
 	router.DELETE("/api/v1/messages/:memory_message", h.ForgetMessage)
 	router.GET("/api/v1/memories/:memory_id/status", h.GetMemoryStatus)
@@ -197,5 +199,86 @@ func TestMemoryStatusTaskIDHTTP(t *testing.T) {
 	_, withoutTask := doMemoryHTTP(t, router, http.MethodGet, "/api/v1/memories/mem-owned/status", "", "X-Test-User", "user-2", "X-Test-Tenant", "user-2")
 	if withTask["code"] == float64(common.CodeSuccess) || withTask["code"] != withoutTask["code"] || withTask["data"] != nil {
 		t.Fatalf("permission mismatch: %v vs %v", withTask, withoutTask)
+	}
+}
+
+func TestAddMessageAggregationHTTPContract(t *testing.T) {
+	router, _, _ := setupMemorySourceHTTP(t)
+	post := func(body string, code int) map[string]any {
+		t.Helper()
+		w, resp := doMemoryHTTP(t, router, http.MethodPost, "/api/v1/messages", body, "Idempotency-Key", "retry")
+		if w.Code != code {
+			t.Fatalf("HTTP %d, want %d: %v", w.Code, code, resp)
+		}
+		if code == http.StatusConflict {
+			if resp["code"] != float64(common.CodeConflict) {
+				t.Fatalf("conflict: %v", resp)
+			}
+			return nil
+		}
+		tasks := resp["data"].(map[string]any)["tasks"].([]any)
+		if len(tasks) != 1 {
+			t.Fatalf("tasks: %v", tasks)
+		}
+		return tasks[0].(map[string]any)
+	}
+	const body = `{"memory_id":"mem-owned","agent_id":"a","session_id":"s","user_input":"q","agent_response":"a"}`
+	first := post(body, http.StatusAccepted)
+	id := first["task_id"].(string)
+	if first["state"] != "collecting" || post(body, http.StatusAccepted)["task_id"] != id {
+		t.Fatalf("collecting retry: %v", first)
+	}
+	post(`{"memory_id":"mem-owned","agent_id":"a","session_id":"s","user_input":"changed","agent_response":"a"}`, http.StatusConflict)
+	const path = "/api/v1/memories/mem-owned/status"
+	_, resp := doMemoryHTTP(t, router, http.MethodGet, path, "")
+	status := resp["data"].(map[string]any)
+	if status["settled"] != false || status["tasks"].(map[string]any)["outstanding"] != float64(1) {
+		t.Fatalf("status: %v", status)
+	}
+	_, resp = doMemoryHTTP(t, router, http.MethodGet, path+"?task_id="+id, "")
+	task := resp["data"].(map[string]any)
+	if task["raw"] != "collecting" || task["state"] != "processing" {
+		t.Fatalf("task: %v", task)
+	}
+	w, direct := doMemoryHTTP(t, router, http.MethodPost, "/api/v1/messages", `{"memory_id":"mem-owned","agent_id":"a","session_id":"s","aggregated":true,"messages":[{"user_input":"x","agent_response":"y"}]}`)
+	if w.Code != http.StatusAccepted || direct["data"].(map[string]any)["tasks"].([]any)[0].(map[string]any)["state"] != "preparing" {
+		t.Fatalf("direct: %v", direct)
+	}
+	post(`{"memory_id":["mem-owned","missing"],"agent_id":"a","session_id":"s","user_input":"q","agent_response":"a"}`, http.StatusOK)
+}
+
+func TestAddMessageExecution(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		t.Run(fmt.Sprintf("aggregated=%t", direct), func(t *testing.T) {
+			router, db, _ := setupMemorySourceHTTP(t)
+			const section = `{"kind":"read","text":"读🙂","status":"success"}`
+			body := fmt.Sprintf(`{"memory_id":"mem-owned","agent_id":"a","session_id":"s","aggregated":%t,"messages":[
+ {"user_input":"问","execution":[%s,%s,{"kind":"tool","text":"timeout"}]},
+ {"agent_response":"答","execution":[{"kind":"edit","text":"x","status":"bad"}]}]}`, direct, section, section)
+			post := func(input string, want int) {
+				t.Helper()
+				w, _ := doMemoryHTTP(t, router, http.MethodPost, "/api/v1/messages", input, "Idempotency-Key", "execution")
+				if w.Code != want {
+					t.Fatalf("HTTP %d, want %d: %s", w.Code, want, w.Body)
+				}
+			}
+			post(body, http.StatusAccepted)
+			post(strings.Replace(body, `"text":"timeout"`, `"text":"timeout","status":"unknown"`, 1), http.StatusAccepted)
+			post(strings.Replace(body, "success", "failed", 1), http.StatusConflict)
+			post(strings.Replace(body, "timeout", "changed", 1), http.StatusConflict)
+			var task entity.MemoryTask
+			if err := db.Take(&task).Error; err != nil {
+				t.Fatal(err)
+			}
+			turns := task.Input["turns"].([]any)
+			if len(turns) != 2 || turns[1].(map[string]any)["execution"] != nil {
+				t.Fatalf("unexpected turns: %v", turns)
+			}
+			got, _ := json.Marshal(turns[0].(map[string]any)["execution"])
+			want := `[{"kind":"read","status":"success","text":"读🙂"},{"kind":"read","status":"success","text":"读🙂"},{"kind":"tool","status":"unknown","text":"timeout"}]`
+			if string(got) != want {
+				t.Fatalf("stored execution: %s", got)
+			}
+		})
 	}
 }

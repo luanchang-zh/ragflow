@@ -49,6 +49,14 @@ def test_add_request_and_response(sdk, mock_api, memory_ids, user_id):
     assert_request(calls, "POST", "/messages", body={**arguments, "user_id": user_id or ""})
 
 
+@pytest.mark.parametrize("extra,expected", [({}, {}), ({"aggregated": False}, {}), ({"aggregated": True}, {"aggregated": True})])
+def test_add_aggregated_flag_wire_contract(sdk, mock_api, extra, expected):
+    calls = mock_api({"code": 0, "message": "All add to task.", "data": None})
+    arguments = dict(memory_id=["mem-1"], agent_id="agent", session_id="session", user_input="question", agent_response="answer")
+    assert sdk.add_message(**arguments, **extra) == "All add to task."
+    assert_request(calls, "POST", "/messages", body={**arguments, "user_id": "", **expected})
+
+
 @pytest.mark.parametrize("missing", ["memory_id", "agent_id", "session_id", "user_input", "agent_response"])
 def test_add_requires_arguments(sdk, missing):
     arguments = dict(memory_id=["memory"], agent_id="agent", session_id="session", user_input="question", agent_response="answer")

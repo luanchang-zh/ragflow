@@ -62,6 +62,9 @@ type MemoryMessage struct {
 	// one isolated exchange at a time. When empty the single UserInput/AgentResponse
 	// pair above is the batch of one.
 	Turns []MemoryTurn
+	// Aggregated marks a caller-preaggregated batch that is written directly as
+	// one raw source instead of joining server-side turn collection.
+	Aggregated bool
 	// anchorAt keeps the exact reference time for a live write or a task
 	// carrying a server-local timestamp without an offset.
 	anchorAt time.Time
@@ -74,6 +77,18 @@ type MemoryTurn struct {
 	AgentResponse          string
 	CreatedAt              string
 	OriginalConversationAt string
+	// Execution is the optional, already sanitized execution context carried
+	// into the raw row's sixth meta column. Ordinary API callers need not set it.
+	Execution []MemoryExecutionSection `json:"execution,omitempty"`
+}
+
+// MemoryExecutionSection is one raw execution record in emission order. Records
+// are never merged; Status is one of unknown, success, failed, interrupted and
+// defaults to unknown when omitted.
+type MemoryExecutionSection struct {
+	Kind   string `json:"kind"`
+	Text   string `json:"text"`
+	Status string `json:"status"`
 }
 
 // turns returns the message as a list of turns, so callers that predate batching
@@ -246,6 +261,9 @@ type MemoryMessageService struct {
 	// the consolidation worker without resolving an embedding provider; the
 	// constructor wires embedAndSaveMessages.
 	saveMessages func(context.Context, *CreateMemoryResponse, []map[string]any) error
+	// idempotencyCache holds best-effort cross-batch key dedup entries. A nil or
+	// failing cache falls back to dedup inside the open batch's durable input.
+	idempotencyCache memoryIdempotencyCache
 }
 
 // NewMemoryMessageService constructs a service bound to the
@@ -287,6 +305,9 @@ func NewMemoryMessageService(memories *MemoryService) *MemoryMessageService {
 	svc.consolidationChat = svc.chatForConsolidation
 	svc.mergeChat = svc.chatForConsolidationVerify
 	svc.saveMessages = svc.embedAndSaveMessages
+	if kv != nil {
+		svc.idempotencyCache = kv
+	}
 	return svc
 }
 
@@ -300,10 +321,24 @@ func (s *MemoryMessageService) queueSaveToMemoryTask(ctx context.Context, memory
 	if s == nil || s.memories == nil {
 		return nil, errors.New("memory: nil MemoryMessageService or memory dependency")
 	}
+	turns := append([]MemoryTurn(nil), msg.turns()...)
+	for i := range turns {
+		turns[i].Execution = normalizeMemoryTurnExecution(turns[i].Execution)
+	}
+	msg.Turns = turns
+	ingest := s.memories.effectiveIngestConfig()
+	if !msg.Aggregated && ingest.FlushTurns > 1 {
+		return s.queueAggregatedRawTasks(ctx, memoryIDs, msg, key, ingest)
+	}
+	return s.queueDirectRawTasks(ctx, memoryIDs, msg, key)
+}
+
+func (s *MemoryMessageService) queueDirectRawTasks(ctx context.Context, memoryIDs []string, msg MemoryMessage, key string) (*QueueSaveResult, error) {
 	if key == "" {
 		key = newUUIDString()
 	}
-	fields := []any{msg.UserID, msg.AgentID, msg.SessionID, msg.turns()}
+	turns := msg.turns()
+	fields := []any{msg.UserID, msg.AgentID, msg.SessionID, turns}
 	if fallback := msg.fallbackTime(); fallback != "" {
 		fields = append(fields, fallback)
 	}
@@ -351,7 +386,7 @@ func (s *MemoryMessageService) queueSaveToMemoryTask(ctx context.Context, memory
 func (s *MemoryMessageService) acceptRawTask(ctx context.Context, mem *CreateMemoryResponse, msg MemoryMessage, key, hash string) (*entity.MemoryTask, bool, error) {
 	memoryID := mem.ID
 	ingest := s.memories.effectiveIngestConfig()
-	id := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join([]string{"memory-write-v1", permission.TenantIDFromContext(ctx), permission.UserIDFromContext(ctx), key, memoryID}, "|"))))[:32]
+	id := memoryRequestID(permission.TenantIDFromContext(ctx), permission.UserIDFromContext(ctx), key, memoryID)
 	lookup := func() (*entity.MemoryTask, error) { return s.memoryTaskDAO.GetByID(ctx, s.db, id) }
 	record, err := lookup()
 	if !errors.Is(err, gorm.ErrRecordNotFound) {

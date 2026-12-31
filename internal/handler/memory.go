@@ -567,6 +567,7 @@ func (ids *messageMemoryIDs) UnmarshalJSON(data []byte) error {
 }
 
 type AddMessageRequest struct {
+	Aggregated    bool             `json:"aggregated"`
 	MemoryIDs     messageMemoryIDs `json:"memory_id" binding:"required"`
 	AgentID       string           `json:"agent_id" binding:"required"`
 	SessionID     string           `json:"session_id" binding:"required"`
@@ -586,9 +587,10 @@ type AddMessageRequest struct {
 
 // AddMessageTurnRequest is one exchange inside a batched session submission.
 type AddMessageTurnRequest struct {
-	UserInput      string `json:"user_input"`
-	AgentResponse  string `json:"agent_response"`
-	ConversationAt string `json:"conversation_at"`
+	Execution      []service.MemoryExecutionSection `json:"execution"`
+	UserInput      string                           `json:"user_input"`
+	AgentResponse  string                           `json:"agent_response"`
+	ConversationAt string                           `json:"conversation_at"`
 }
 
 // AddMessage handles POST request for adding messages
@@ -658,6 +660,7 @@ func (h *MemoryHandler) AddMessage(c *gin.Context) {
 			return
 		}
 		turns = append(turns, service.MemoryTurn{
+			Execution:              turn.Execution,
 			UserInput:              turn.UserInput,
 			AgentResponse:          turn.AgentResponse,
 			CreatedAt:              turnAt,
@@ -676,6 +679,7 @@ func (h *MemoryHandler) AddMessage(c *gin.Context) {
 	}
 
 	msg := service.MemoryMessage{
+		Aggregated:             reqBody.Aggregated,
 		UserID:                 effectiveUserID,
 		AgentID:                reqBody.AgentID,
 		SessionID:              reqBody.SessionID,

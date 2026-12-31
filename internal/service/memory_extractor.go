@@ -219,7 +219,7 @@ func (s *MemoryMessageService) HandleSaveToMemoryTask(ctx context.Context, taskI
 		switch task.State {
 		case entity.MemoryTaskStateCompleted, entity.MemoryTaskStateFailed:
 			return MemoryTaskAcknowledge, nil
-		case entity.MemoryTaskStatePreparing, entity.MemoryTaskStatePending, entity.MemoryTaskStateExtracted, entity.MemoryTaskStateStored:
+		case entity.MemoryTaskStateCollecting, entity.MemoryTaskStatePreparing, entity.MemoryTaskStatePending, entity.MemoryTaskStateExtracted, entity.MemoryTaskStateStored:
 			return MemoryTaskLeaveUnsettled, nil
 		default:
 			return MemoryTaskAcknowledge, fmt.Errorf("memory: task %s has unknown state %q", taskID, task.State)

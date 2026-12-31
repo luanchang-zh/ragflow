@@ -84,7 +84,7 @@ class TestGetRecentMessage:
         other = memory_factory()
         assert client.get_recent_messages([other.id]) == []
         payload = dict(populated_memory["payloads"][0], memory_id=[other.id], session_id=f"{other.id}-session")
-        assert client.add_message(**payload) == "All add to task."
+        assert client.add_message(**payload, aggregated=True) == "All add to task."
         other_rows = wait_until(lambda: client.get_recent_messages([other.id]), lambda rows: len(rows) == 1)
         assert_identity(other_rows[0], payload, other.id)
         assert other_rows[0]["content"] == f"User Input: {payload['user_input']}\nAgent Response: {payload['agent_response']}"

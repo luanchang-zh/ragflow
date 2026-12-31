@@ -46,7 +46,7 @@ def payload_for(memories):
 def test_add_message(client, memory_factory, types):
     memory = memory_factory(memory_type=types)
     payload = payload_for([memory])
-    assert client.add_message(**payload) == "All add to task."
+    assert client.add_message(**payload, aggregated=True) == "All add to task."
     result = wait_until(memory.list_memory_messages, lambda value: value["messages"]["total_count"] == 1)
     rows = result["messages"]["message_list"]
     assert len(rows) == 1
@@ -59,7 +59,7 @@ def test_add_message(client, memory_factory, types):
 def test_add_to_multiple_memory(client, memory_factory):
     memories = [memory_factory(), memory_factory()]
     payload = payload_for(memories)
-    assert client.add_message(**payload) == "All add to task."
+    assert client.add_message(**payload, aggregated=True) == "All add to task."
     ids = []
     for memory in memories:
         result = wait_until(memory.list_memory_messages, lambda value: value["messages"]["total_count"] == 1)
@@ -104,7 +104,7 @@ def test_external_user_trimmed_and_does_not_control_memory_access(client, memory
     memory = memory_factory()
     payload = payload_for([memory])
     payload["user_id"] = "  external-subject  "
-    assert client.add_message(**payload) == "All add to task."
+    assert client.add_message(**payload, aggregated=True) == "All add to task."
     result = wait_until(memory.list_memory_messages, lambda value: value["messages"]["total_count"] == 1)
     assert_content(memory.get_message_content(result["messages"]["message_list"][0]["message_id"]), payload, memory.id)
 
@@ -126,6 +126,27 @@ def test_partial_memory_failure_is_reported_and_valid_save_persists(client, memo
     payload = payload_for([memory])
     payload["memory_id"] = [memory.id, uuid4().hex]
     with pytest.raises(Exception, match="Some messages failed to add"):
-        client.add_message(**payload)
+        client.add_message(**payload, aggregated=True)
     result = wait_until(memory.list_memory_messages, lambda value: value["messages"]["total_count"] == 1)
     assert_content(memory.get_message_content(result["messages"]["message_list"][0]["message_id"]), payload, memory.id)
+
+
+def test_default_server_aggregation_batches_five_turns_into_one_raw(client, memory_factory):
+    memory = memory_factory()
+    namespace = uuid4().hex
+    session = f"{namespace}-agg-session"
+    for i in range(5):
+        # aggregated omitted: server default aggregation closes the batch at five turns.
+        assert client.add_message([memory.id], f"{namespace}-agent", session, f"agg-question-{i}", f"agg-answer-{i}", user_id=f"{namespace}-user") == "All add to task."
+    result = wait_until(memory.list_memory_messages, lambda value: value["messages"]["total_count"] >= 1)
+    messages = result["messages"]
+    assert messages["total_count"] == 1, messages
+    row = messages["message_list"][0]
+    assert row["session_id"] == session and row["agent_id"] == f"{namespace}-agent", row
+    content = memory.get_message_content(row["message_id"])["content"]
+    positions = []
+    for i in range(5):
+        pos = content.find(f"User Input: agg-question-{i}\nAgent Response: agg-answer-{i}")
+        assert pos >= 0, content
+        positions.append(pos)
+    assert positions == sorted(positions), positions

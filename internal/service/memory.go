@@ -1429,13 +1429,16 @@ func (s *MemoryService) validateMemoryIngestLimits(memoryIDs []string, msg Memor
 	}
 	remaining := cfg.MaxBatchChars
 	for _, turn := range turns {
-		remaining -= utf8.RuneCountInString(turn.UserInput)
+		remaining -= utf8.RuneCountInString(turn.UserInput) + utf8.RuneCountInString(turn.AgentResponse)
 		if remaining < 0 {
 			return &MemoryIngestLimitError{field: "max_batch_chars", max: cfg.MaxBatchChars}
 		}
-		remaining -= utf8.RuneCountInString(turn.AgentResponse)
-		if remaining < 0 {
-			return &MemoryIngestLimitError{field: "max_batch_chars", max: cfg.MaxBatchChars}
+		for _, section := range turn.Execution {
+			// The raw renderer wraps each kind in "\n[" and "]\n".
+			remaining -= utf8.RuneCountInString(section.Kind) + utf8.RuneCountInString(section.Text) + 4
+			if remaining < 0 {
+				return &MemoryIngestLimitError{field: "max_batch_chars", max: cfg.MaxBatchChars}
+			}
 		}
 	}
 	return nil

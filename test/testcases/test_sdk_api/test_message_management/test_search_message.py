@@ -167,7 +167,7 @@ class TestSearchMessage:
         other = memory_factory()
         assert client.search_message("", [other.id]) == []
         payload = dict(populated_memory["payloads"][0], memory_id=[other.id], session_id=f"{other.id}-session")
-        assert client.add_message(**payload) == "All add to task."
+        assert client.add_message(**payload, aggregated=True) == "All add to task."
         result = wait_until(other.list_memory_messages, lambda value: value["messages"]["total_count"] == 1)
         other_row = result["messages"]["message_list"][0]
         assert_identity(other_row, payload, other.id)

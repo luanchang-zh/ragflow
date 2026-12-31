@@ -22,6 +22,8 @@ import "time"
 type MemoryTaskState string
 
 const (
+	// Collecting accepts turns until next_retry_at or the first claim.
+	MemoryTaskStateCollecting MemoryTaskState = "collecting"
 	// Preparing holds the source writer's lease until the raw document is durable.
 	MemoryTaskStatePreparing MemoryTaskState = "preparing"
 	MemoryTaskStatePending   MemoryTaskState = "pending"

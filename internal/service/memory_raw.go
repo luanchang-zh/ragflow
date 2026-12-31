@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -97,6 +98,9 @@ func encodeMemoryTurnsForInput(turns []MemoryTurn) []map[string]any {
 			"agent_response":  turn.AgentResponse,
 			"conversation_at": turn.CreatedAt,
 		}
+		if execution := normalizeMemoryTurnExecution(turn.Execution); len(execution) > 0 {
+			item["execution"] = execution
+		}
 		if turn.OriginalConversationAt != "" {
 			item["original_conversation_at"] = turn.OriginalConversationAt
 		}
@@ -130,6 +134,19 @@ func decodeMemoryTurnsFromInput(value any) []MemoryTurn {
 			CreatedAt:              stringFromJSONMap(item, "conversation_at"),
 			OriginalConversationAt: stringFromJSONMap(item, "original_conversation_at"),
 		}
+		switch sections := item["execution"].(type) {
+		case []MemoryExecutionSection:
+			turn.Execution = sections
+		case []any:
+			for _, value := range sections {
+				section, _ := value.(map[string]any)
+				kind, _ := section["kind"].(string)
+				text, _ := section["text"].(string)
+				status, _ := section["status"].(string)
+				turn.Execution = append(turn.Execution, MemoryExecutionSection{Kind: kind, Text: text, Status: status})
+			}
+		}
+		turn.Execution = normalizeMemoryTurnExecution(turn.Execution)
 		turns = append(turns, turn)
 	}
 	return turns
@@ -175,12 +192,14 @@ func (s *MemoryMessageService) buildMemoryRawTaskInput(
 		}
 	}
 	input := entity.JSONMap{
-		memoryRawInputRequestHash: requestHash,
-		"user_id":                 msg.UserID,
-		"agent_id":                msg.AgentID,
-		"session_id":              msg.SessionID,
-		memoryRawInputTurns:       encodeMemoryTurnsForInput(msg.turns()),
-		memoryRawInputSourcePlan:  plan,
+		"user_id":                msg.UserID,
+		"agent_id":               msg.AgentID,
+		"session_id":             msg.SessionID,
+		memoryRawInputTurns:      encodeMemoryTurnsForInput(msg.turns()),
+		memoryRawInputSourcePlan: plan,
+	}
+	if requestHash != "" {
+		input[memoryRawInputRequestHash] = requestHash
 	}
 	return input, plan, nil
 }
@@ -357,7 +376,54 @@ func buildRawMessageFromRendered(rawMessageID int64, memoryID string, msg Memory
 	return row
 }
 
+// freezeRawBatch orders a collected batch by actual turn instant and persists
+// the write plan under the current lease before any document engine write.
+func (s *MemoryMessageService) freezeRawBatch(ctx context.Context, task *entity.MemoryTask, leaseOwner string) error {
+	turns := decodeMemoryTurnsFromInput(task.Input[memoryRawInputTurns])
+	if len(turns) == 0 {
+		return fmt.Errorf("%w: collecting raw task %s has no turns", errPermanentMemoryTask, task.TaskID)
+	}
+	type timedTurn struct {
+		turn MemoryTurn
+		at   time.Time
+	}
+	timed := make([]timedTurn, len(turns))
+	for i, turn := range turns {
+		timed[i] = timedTurn{turn: turn, at: parseMemoryConversationClock(turn.CreatedAt, turn.OriginalConversationAt).at}
+	}
+	sort.SliceStable(timed, func(i, j int) bool { return timed[i].at.Before(timed[j].at) })
+	sortedTurns := make([]MemoryTurn, len(timed))
+	for i, entry := range timed {
+		sortedTurns[i] = entry.turn
+	}
+	msg := MemoryMessage{
+		UserID:    stringFromJSONMap(task.Input, "user_id"),
+		AgentID:   stringFromJSONMap(task.Input, "agent_id"),
+		SessionID: stringFromJSONMap(task.Input, "session_id"),
+		Turns:     sortedTurns,
+	}
+	ingest := s.memories.effectiveIngestConfig()
+	input, _, err := s.buildMemoryRawTaskInput(ctx, task.MemoryID, task.SourceID, msg, "", ingest.WriteTranscript, ingest.TranscriptWindowChars, ingest.WriteTopics)
+	if err != nil {
+		return err
+	}
+	ok, err := s.memoryTaskDAO.SaveRawPlan(ctx, s.memories.db, task.TaskID, leaseOwner, memoryNow, input)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return dao.ErrMemoryTaskLeaseLost
+	}
+	task.Input, task.State, task.NextRetryAt = input, entity.MemoryTaskStatePreparing, nil
+	return nil
+}
+
 func (s *MemoryMessageService) resumeRawMemoryTask(ctx context.Context, task *entity.MemoryTask, leaseOwner string) error {
+	if task.State == entity.MemoryTaskStateCollecting {
+		if err := s.freezeRawBatch(ctx, task, leaseOwner); err != nil {
+			return err
+		}
+	}
 	write, err := decodeMemoryRawWrite(task)
 	if err != nil {
 		return err

@@ -357,7 +357,7 @@ func TestMemoryRawOnlyIngestSwitches(t *testing.T) {
 				return `{"headline":"Track milestones","topics":["added the first milestone","reviewed the export"]}`, nil
 			}
 			msg := MemoryMessage{
-				UserID: "user-1", AgentID: "agent-1", SessionID: "session-1",
+				UserID: "user-1", AgentID: "agent-1", SessionID: "session-1", Aggregated: true,
 				Turns: []MemoryTurn{
 					{UserInput: "add the first milestone", AgentResponse: "done"},
 					{UserInput: "now review the export", AgentResponse: "reviewed"},
@@ -434,7 +434,7 @@ func TestMemoryRawFactsWritesTopicsBeforeExtract(t *testing.T) {
 		return `{"topics":["first aspect","second aspect"]}`, nil
 	}
 	msg := MemoryMessage{
-		UserID: "user-1", AgentID: "agent-1", SessionID: "session-1",
+		UserID: "user-1", AgentID: "agent-1", SessionID: "session-1", Aggregated: true,
 		Turns: []MemoryTurn{
 			{UserInput: "first question", AgentResponse: "first answer"},
 			{UserInput: "second question", AgentResponse: "second answer"},
@@ -499,7 +499,7 @@ func TestMemoryRawTopicsFrozenAtAcceptance(t *testing.T) {
 			accepter := NewMemoryMessageService(NewMemoryService(db, store, WithMemoryConfig(config.MemoryConfig{Ingest: acceptCfg})))
 			accepter.taskPublisher = &recordingTaskPublisher{}
 			msg := MemoryMessage{
-				UserID: "user-1", AgentID: "agent-1", SessionID: "session-1",
+				UserID: "user-1", AgentID: "agent-1", SessionID: "session-1", Aggregated: true,
 				UserInput: "plan the export", AgentResponse: "draft it",
 			}
 			res, err := accepter.queueSaveToMemoryTask(t.Context(), []string{"mem-1"}, msg, "topics-freeze")
@@ -594,7 +594,7 @@ func TestMemoryRawTopicsFailuresDoNotBlock(t *testing.T) {
 			svc.taskPublisher = &recordingTaskPublisher{}
 			svc.saveMessages = store.save
 			tc.setup(t, db, svc, store)
-			msg := MemoryMessage{UserID: "user-1", AgentID: "agent-1", SessionID: "session-1", UserInput: "plan the export", AgentResponse: "draft it"}
+			msg := MemoryMessage{UserID: "user-1", AgentID: "agent-1", SessionID: "session-1", Aggregated: true, UserInput: "plan the export", AgentResponse: "draft it"}
 			res, err := svc.queueSaveToMemoryTask(t.Context(), []string{"mem-1"}, msg, "topics-failures")
 			if err != nil || len(res.Tasks) != 1 {
 				t.Fatalf("queue = %+v, %v", res, err)
@@ -644,7 +644,7 @@ func TestMemoryRawTopicsSaveTaskErrorsStopHandoff(t *testing.T) {
 				}
 				return store.save(ctx, mem, rows)
 			}
-			msg := MemoryMessage{UserID: "user-1", AgentID: "agent-1", SessionID: "session-1", UserInput: "save fails", AgentResponse: "retry"}
+			msg := MemoryMessage{UserID: "user-1", AgentID: "agent-1", SessionID: "session-1", Aggregated: true, UserInput: "save fails", AgentResponse: "retry"}
 			res, err := svc.queueSaveToMemoryTask(t.Context(), []string{"mem-1"}, msg, "topic-save-errors")
 			if err != nil || len(res.Tasks) != 1 {
 				t.Fatalf("queue = %+v, %v", res, err)
@@ -691,7 +691,7 @@ func TestMemoryRawWriteFailureSkipsTopics(t *testing.T) {
 				chatCalls++
 				return `{"topics":["should not run"]}`, nil
 			}
-			msg := MemoryMessage{UserID: "user-1", AgentID: "agent-1", SessionID: "session-1", UserInput: "write fails", AgentResponse: "retry"}
+			msg := MemoryMessage{UserID: "user-1", AgentID: "agent-1", SessionID: "session-1", Aggregated: true, UserInput: "write fails", AgentResponse: "retry"}
 			res, err := svc.queueSaveToMemoryTask(t.Context(), []string{"mem-1"}, msg, "source-failure")
 			if err != nil || len(res.Tasks) != 1 {
 				t.Fatalf("queue = %+v, %v", res, err)
@@ -731,7 +731,7 @@ func TestMemoryRawTopicsCancellationStopsHandoff(t *testing.T) {
 		cancel()
 		return `{"topics":["must not persist"]}`, nil
 	}
-	msg := MemoryMessage{UserID: "user-1", AgentID: "agent-1", SessionID: "session-1", UserInput: "cancel me", AgentResponse: "ok"}
+	msg := MemoryMessage{UserID: "user-1", AgentID: "agent-1", SessionID: "session-1", Aggregated: true, UserInput: "cancel me", AgentResponse: "ok"}
 	res, err := svc.queueSaveToMemoryTask(t.Context(), []string{"mem-1"}, msg, "cancel-topics")
 	if err != nil || len(res.Tasks) != 1 {
 		t.Fatalf("queue = %+v, %v", res, err)
@@ -761,7 +761,7 @@ func TestMemoryRawTopicsLeaseLossStopsHandoff(t *testing.T) {
 	svc := NewMemoryMessageService(NewMemoryService(db, store, WithMemoryConfig(config.MemoryConfig{Ingest: cfg})))
 	svc.taskPublisher = &recordingTaskPublisher{}
 	svc.saveMessages = store.save
-	msg := MemoryMessage{UserID: "user-1", AgentID: "agent-1", SessionID: "session-1", UserInput: "lease loss", AgentResponse: "ok"}
+	msg := MemoryMessage{UserID: "user-1", AgentID: "agent-1", SessionID: "session-1", Aggregated: true, UserInput: "lease loss", AgentResponse: "ok"}
 	res, err := svc.queueSaveToMemoryTask(t.Context(), []string{"mem-1"}, msg, "lease-loss-topics")
 	if err != nil || len(res.Tasks) != 1 {
 		t.Fatalf("queue = %+v, %v", res, err)
@@ -807,7 +807,7 @@ func TestMemoryRawTopicsRetrySkipsExistingSameSource(t *testing.T) {
 		chatCalls++
 		return `{"topics":["first aspect","second aspect"]}`, nil
 	}
-	msg := MemoryMessage{UserID: "user-1", AgentID: "agent-1", SessionID: "session-1", UserInput: "retry me", AgentResponse: "ok"}
+	msg := MemoryMessage{UserID: "user-1", AgentID: "agent-1", SessionID: "session-1", Aggregated: true, UserInput: "retry me", AgentResponse: "ok"}
 	res, err := svc.queueSaveToMemoryTask(t.Context(), []string{"mem-1"}, msg, "retry-topics")
 	if err != nil || len(res.Tasks) != 1 {
 		t.Fatalf("queue = %+v, %v", res, err)
@@ -864,7 +864,7 @@ func TestMemoryRawTopicsPerSourceInSameSession(t *testing.T) {
 		return `{"topics":["aspect"]}`, nil
 	}
 	for _, input := range []string{"first raw", "second raw"} {
-		msg := MemoryMessage{UserID: "user-1", AgentID: "agent-1", SessionID: "shared-session", UserInput: input, AgentResponse: "ok"}
+		msg := MemoryMessage{UserID: "user-1", AgentID: "agent-1", SessionID: "shared-session", UserInput: input, AgentResponse: "ok", Aggregated: true}
 		res, err := svc.queueSaveToMemoryTask(t.Context(), []string{"mem-1"}, msg, input)
 		if err != nil || len(res.Tasks) != 1 {
 			t.Fatalf("queue %q = %+v, %v", input, res, err)
